@@ -1,0 +1,37 @@
+# secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+# dependencies / builds
+backend/venv/
+backend/ocr-venv/
+frontend/node_modules/
+frontend/.next/
+__pycache__/
+*.pyc
+# company data / logs (stays on the DGX)
+backend/data/
+backend/logs/
+backend/nohup.out
+backend/tests/fixtures/
+*.db
+*.db-*
+*.log
+health_history.csv
+# backups, archives, notes
+*.bak*
+*.zip
+apex_*.txt
+user_files/
+# more build output / data / certs
+frontend/.next*/
+backups/
+scripts/certs/
+backend/knowledge/warehouse/source/
+backend/knowledge/
+*.deb
+.claude/
+scripts/.health_snapshot_state.json

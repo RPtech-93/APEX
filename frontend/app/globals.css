@@ -1,0 +1,438 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-geist-mono);
+  --font-heading: var(--font-sans);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+}
+
+:root {
+  /* page accent (Apex emerald by default); the dashboard layout swaps these for the colour of
+     the Universe planet the page belongs to — see lib/planetThemes.js */
+  --pa: #10b981; --pa-rgb: 16,185,129;
+  --pa-l: #4ade80; --pa-l-rgb: 74,222,128;
+  --pa-xl: #6ee7b7; --pa-xl-rgb: 110,231,183;
+  --pa-xxl: #a7f3d0; --pa-pale: #d1fae5;
+  --pa-d: #059669; --pa-dd: #047857; --pa-ddd: #065f46;
+  --pa-shift: 0deg;
+  --color-emerald-100: var(--pa-pale); --color-emerald-200: var(--pa-xxl); --color-emerald-300: var(--pa-xl);
+  --color-emerald-400: var(--pa-l); --color-emerald-500: var(--pa); --color-emerald-600: var(--pa-d);
+  --color-emerald-700: var(--pa-dd); --color-emerald-800: var(--pa-ddd);
+  --background: transparent;
+  --foreground: #f1f5f9;
+  --card: rgba(255,255,255,0.06);
+  --card-foreground: #f1f5f9;
+  --popover: rgba(10,10,20,0.9);
+  --popover-foreground: #f1f5f9;
+  --primary: var(--pa);
+  --primary-foreground: #ffffff;
+  --secondary: rgba(255,255,255,0.08);
+  --secondary-foreground: #f1f5f9;
+  --muted: rgba(255,255,255,0.06);
+  --muted-foreground: rgba(255,255,255,0.5);
+  --accent: rgba(var(--pa-rgb),0.15);
+  --accent-foreground: var(--pa);
+  --destructive: #ef4444;
+  --border: rgba(255,255,255,0.1);
+  --input: rgba(255,255,255,0.08);
+  --ring: var(--pa);
+  --radius: 0.625rem;
+  --sidebar: rgba(0,0,0,0.4);
+  --sidebar-foreground: #f1f5f9;
+  --sidebar-primary: var(--pa);
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: rgba(var(--pa-rgb),0.15);
+  --sidebar-accent-foreground: var(--pa);
+  --sidebar-border: rgba(255,255,255,0.08);
+  --sidebar-ring: var(--pa);
+
+  /* App specific */
+  --app-bg: transparent;
+  --app-card: rgba(255,255,255,0.06);
+  --app-border: rgba(255,255,255,0.1);
+  --app-text: rgba(255,255,255,0.9);
+  --app-text-muted: rgba(255,255,255,0.5);
+  --app-purple: var(--pa);
+  --app-purple-light: rgba(var(--pa-rgb),0.12);
+  --app-purple-border: rgba(255,255,255,0.1);
+  --app-header-bg: rgba(0,0,0,0.3);
+  --app-sidebar-bg: rgba(0,0,0,0.4);
+  --app-input-bg: rgba(255,255,255,0.06);
+  --app-table-alt: rgba(255,255,255,0.03);
+  --app-hover: rgba(255,255,255,0.08);
+}
+
+.dark {
+  --background: #0f0f14;
+  --foreground: #f1f5f9;
+  --card: #1a1a24;
+  --card-foreground: #f1f5f9;
+  --popover: #1a1a24;
+  --popover-foreground: #f1f5f9;
+  --primary: #a78bfa;
+  --primary-foreground: #0f0f14;
+  --secondary: #1e1e2e;
+  --secondary-foreground: #f1f5f9;
+  --muted: #1e1e2e;
+  --muted-foreground: #94a3b8;
+  --accent: #2d2b45;
+  --accent-foreground: #a78bfa;
+  --destructive: #f87171;
+  --border: #2d2b45;
+  --input: #2d2b45;
+  --ring: #a78bfa;
+  --sidebar: #13131e;
+  --sidebar-foreground: #f1f5f9;
+  --sidebar-primary: #a78bfa;
+  --sidebar-primary-foreground: #0f0f14;
+  --sidebar-accent: #2d2b45;
+  --sidebar-accent-foreground: #a78bfa;
+  --sidebar-border: #2d2b45;
+  --sidebar-ring: #a78bfa;
+
+  /* App specific */
+  --app-bg: #0f0f14;
+  --app-card: #1a1a24;
+  --app-border: #2d2b45;
+  --app-text: #f1f5f9;
+  --app-text-muted: #94a3b8;
+  --app-purple: #a78bfa;
+  --app-purple-light: #2d2b45;
+  --app-purple-border: #3d3a5e;
+  --app-header-bg: #13131e;
+  --app-sidebar-bg: #13131e;
+  --app-input-bg: #1e1e2e;
+  --app-table-alt: #1e1e2e;
+  --app-hover: #252535;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+    transition: background-color 0.2s ease, border-color 0.2s ease, color 0.15s ease;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+  html {
+    @apply font-sans;
+  }
+}
+
+/* ═══════════════════════════════════════════════
+   APEX DARK GLASS OVERRIDES
+   Override hardcoded white/light colors in ChatShell
+   ═══════════════════════════════════════════════ */
+
+/* Body & root background transparent so video shows through */
+body, html {
+  background: transparent !important;
+}
+
+/* Chat area background */
+[style*="background: #fafafe"],
+[style*="background:#fafafe"] {
+  background: transparent !important;
+}
+
+/* White backgrounds → dark glass */
+[style*="background: #ffffff"],
+[style*="background:#ffffff"],
+[style*="background: white"] {
+  background: rgba(0, 0, 0, 0.35) !important;
+  backdrop-filter: blur(20px) !important;
+  -webkit-backdrop-filter: blur(20px) !important;
+}
+
+/* Tab bar */
+[style*="background: #ffffff"][style*="border-bottom"] {
+  background: rgba(0, 0, 0, 0.4) !important;
+  backdrop-filter: blur(30px) !important;
+  border-bottom-color: rgba(255,255,255,0.08) !important;
+}
+
+/* AI message bubbles */
+.ai-msg {
+  background: rgba(255,255,255,0.06) !important;
+  border-color: rgba(255,255,255,0.1) !important;
+  color: rgba(255,255,255,0.9) !important;
+  box-shadow: none !important;
+}
+.ai-msg p { color: rgba(255,255,255,0.85) !important; }
+.ai-msg strong { color: var(--pa) !important; }
+.ai-msg code {
+  background: rgba(var(--pa-rgb),0.12) !important;
+  color: var(--pa-xl) !important;
+  border-color: rgba(var(--pa-rgb),0.25) !important;
+}
+.ai-msg pre {
+  background: rgba(0,0,0,0.3) !important;
+  border-color: rgba(255,255,255,0.08) !important;
+  color: rgba(255,255,255,0.85) !important;
+}
+.ai-msg a { color: var(--pa) !important; }
+.ai-msg li, .ai-msg td { color: rgba(255,255,255,0.8) !important; }
+.ai-msg th {
+  background: rgba(var(--pa-rgb),0.2) !important;
+  color: var(--pa-xl) !important;
+}
+.ai-msg td { border-bottom-color: rgba(255,255,255,0.06) !important; }
+
+/* DataTable */
+[style*="border: 1px solid rgba(139,92,246,0.2)"] {
+  border-color: rgba(255,255,255,0.1) !important;
+}
+[style*="background: #ffffff"][style*="border-bottom"],
+[style*="background: #f9f7ff"] {
+  background: rgba(255,255,255,0.04) !important;
+  color: rgba(255,255,255,0.85) !important;
+}
+
+/* Suggestion buttons on empty state */
+[style*="background: #ffffff"][style*="border-radius: 12px"],
+[style*="background:#ffffff"][style*="border-radius:12px"] {
+  background: rgba(255,255,255,0.06) !important;
+  border-color: rgba(255,255,255,0.1) !important;
+  color: rgba(255,255,255,0.8) !important;
+}
+
+/* Nav tabs active */
+[style*="color: #9ca3af"] { color: rgba(255,255,255,0.45) !important; }
+
+/* Chip suggestions */
+[style*="background: #f5f3ff"] {
+  background: rgba(var(--pa-rgb),0.1) !important;
+  border-color: rgba(var(--pa-rgb),0.2) !important;
+  color: var(--pa-xl) !important;
+}
+
+/* Model picker button */
+[style*="background: #f3f0ff"] {
+  background: rgba(255,255,255,0.08) !important;
+  border-color: rgba(255,255,255,0.15) !important;
+  color: rgba(255,255,255,0.85) !important;
+}
+
+/* Model picker dropdown */
+[style*="background: #ffffff"][style*="border-radius: 14px"] {
+  background: rgba(10,10,20,0.92) !important;
+  border-color: rgba(255,255,255,0.1) !important;
+}
+
+/* Input placeholder */
+.apex-input::placeholder { color: rgba(255,255,255,0.3) !important; }
+.apex-input { color: rgba(255,255,255,0.9) !important; }
+
+/* Composer glow - keep but subtle */
+.composer-glow {
+  background: linear-gradient(135deg, var(--pa), var(--pa-d), var(--pa)) !important;
+}
+
+/* Export/Clear buttons */
+[style*="color: #d1d5db"][style*="border: 1px solid #e5e7eb"] {
+  color: rgba(255,255,255,0.4) !important;
+  border-color: rgba(255,255,255,0.12) !important;
+}
+
+/* Send button active */
+[style*="background: linear-gradient(135deg, #8b5cf6, #c026d3)"][style*="height: 36px"] {
+  background: linear-gradient(135deg, var(--pa), var(--pa-dd)) !important;
+  box-shadow: 0 0 18px rgba(var(--pa-rgb),0.3) !important;
+}
+
+/* Loading dots */
+[style*="background: linear-gradient(135deg,#8b5cf6,#c026d3)"][style*="width: 7px"] {
+  background: linear-gradient(135deg, var(--pa), var(--pa-d)) !important;
+}
+
+/* AI avatar circle */
+[style*="background: linear-gradient(135deg, #8b5cf6, #c026d3)"][style*="width: 32px"] {
+  background: linear-gradient(135deg, var(--pa), var(--pa-dd)) !important;
+}
+
+/* User message bubble */
+[style*="background: linear-gradient(135deg, #8b5cf6 0%, #c026d3 100%)"][style*="border-radius: 18px"] {
+  background: linear-gradient(135deg, var(--pa), var(--pa-dd)) !important;
+}
+
+/* Sales page white cards */
+[style*="background: #ffffff"][style*="border-radius"] {
+  background: rgba(255,255,255,0.06) !important;
+  backdrop-filter: blur(10px) !important;
+  -webkit-backdrop-filter: blur(10px) !important;
+  color: rgba(255,255,255,0.9) !important;
+  border: 1px solid rgba(255,255,255,0.1) !important;
+}
+
+/* Text colors in cards */
+[style*="color: #374151"] { color: rgba(255,255,255,0.85) !important; }
+[style*="color: #1f2937"] { color: rgba(255,255,255,0.9) !important; }
+[style*="color: #111827"] { color: #fff !important; }
+[style*="color: #6b7280"] { color: rgba(255,255,255,0.5) !important; }
+[style*="color: #9ca3af"] { color: rgba(255,255,255,0.45) !important; }
+[style*="color: #6d28d9"] { color: var(--pa) !important; }
+[style*="color: #7c3aed"] { color: var(--pa) !important; }
+[style*="color: #5b21b6"] { color: var(--pa-xl) !important; }
+
+/* Purple → Green conversion for ChatShell hardcoded colors */
+
+/* User message bubble purple → green */
+[style*="background: linear-gradient(135deg, #8b5cf6 0%, #c026d3 100%)"] {
+  background: linear-gradient(135deg, var(--pa), var(--pa-dd)) !important;
+  box-shadow: 0 3px 16px rgba(var(--pa-rgb),0.3) !important;
+}
+
+/* AI avatar + user avatar circles */
+[style*="background: linear-gradient(135deg, #8b5cf6, #c026d3)"] {
+  background: linear-gradient(135deg, var(--pa), var(--pa-dd)) !important;
+  box-shadow: 0 2px 12px rgba(var(--pa-rgb),0.35) !important;
+}
+
+/* Loading dots */
+[style*="background: linear-gradient(135deg,#8b5cf6,#c026d3)"] {
+  background: linear-gradient(135deg, var(--pa), var(--pa-d)) !important;
+}
+
+/* Contextual chips */
+[style*="background: #f5f3ff"][style*="border-radius: 99px"] {
+  background: rgba(var(--pa-rgb),0.12) !important;
+  border-color: rgba(var(--pa-rgb),0.25) !important;
+  color: var(--pa-xl) !important;
+}
+
+/* Model picker */
+[style*="background: #f3f0ff"][style*="border: 1px solid rgba(139,92,246"] {
+  background: rgba(255,255,255,0.08) !important;
+  border-color: rgba(255,255,255,0.15) !important;
+  color: rgba(255,255,255,0.85) !important;
+}
+[style*="color: #7c3aed"] { color: var(--pa) !important; }
+[style*="color: #8b5cf6"] { color: var(--pa) !important; }
+[style*="color: #a78bfa"] { color: var(--pa-xl) !important; }
+
+/* Send button */
+[style*="background: linear-gradient(135deg, #8b5cf6, #c026d3)"][style*="height: 36px"] {
+  background: linear-gradient(135deg, var(--pa), var(--pa-dd)) !important;
+  box-shadow: 0 0 18px rgba(var(--pa-rgb),0.3) !important;
+}
+
+/* Composer glow border green */
+.composer-glow {
+  background: linear-gradient(135deg, var(--pa), var(--pa-d), var(--pa)) !important;
+  background-size: 300% 300% !important;
+}
+
+/* Tab active color */
+[style*="color: #8b5cf6"][style*="border-bottom"] { color: var(--pa) !important; }
+[style*="border-bottom: 2px solid #8b5cf6"] { border-bottom-color: var(--pa) !important; }
+[style*="border-bottom: 2px solid #10b981"] { border-bottom-color: var(--pa) !important; }
+[style*="border-bottom: 2px solid #f59e0b"] { border-bottom-color: #f59e0b !important; }
+
+/* AI message bold text */
+.ai-msg strong { color: var(--pa-xl) !important; }
+
+/* Copy button hover */
+[style*="color: #d1d5db"] { color: rgba(255,255,255,0.4) !important; }
+
+/* Attached file chips */
+[style*="background: rgba(139,92,246,0.12)"] {
+  background: rgba(var(--pa-rgb),0.12) !important;
+  border-color: rgba(var(--pa-rgb),0.25) !important;
+  color: var(--pa-xl) !important;
+}
+
+/* Empty state icon glow */
+[style*="box-shadow: 0 0 36px"] { 
+  filter: brightness(1.1);
+}
+
+/* Fix wide content overflow in AI messages */
+.ai-msg {
+  max-width: 100% !important;
+  overflow-x: auto !important;
+  overflow-wrap: break-word !important;
+  word-break: break-word !important;
+}
+.ai-msg pre, .ai-msg table {
+  max-width: 100% !important;
+  overflow-x: auto !important;
+  display: block !important;
+}
+.ai-msg p {
+  overflow-wrap: break-word !important;
+  word-break: break-word !important;
+}
+
+/* Dark text left invisible on the dark background — force light for visibility */
+
+/* AI response headings (defined as a CSS rule in ChatShell, so the inline-style
+   overrides above never reach them — they render near-black #111827) */
+.ai-msg h1, .ai-msg h2, .ai-msg h3 { color: #f1f5f9 !important; }
+
+/* po-tracker "Expired POs" stat label (dark red on a dark glass card) */
+[style*="color: #991b1b"] { color: #f87171 !important; }
+
+/* ═══ MOBILE HORIZONTAL OVERFLOW FIX ═══ */
+.dash-content { min-width: 0; max-width: 100%; overflow-x: hidden; }
+.chat-outer { min-width: 0; max-width: 100%; }
+.chat-outer > div[style*="overflow"] { max-width: 100%; }
+
+/* ═══ FIX: content left-margin on mobile (sidebar offset) ═══ */
+@media (max-width: 767px) {
+  .dash-content, .dash-content > * { min-width: 0 !important; }
+}
+.apex-main-content { margin-left: 0 !important; }
+@media (min-width: 768px) {
+  .apex-main-content { margin-left: 260px !important; }
+}
+
+/* ═══════════════════════════════════════════════
+   GLOBAL RESPONSIVE — applies to ALL pages, now & future
+   ═══════════════════════════════════════════════ */
+
+/* Never let anything push the page wider than the screen */
+html, body { max-width: 100%; overflow-x: hidden; }
+
+/* Mobile: keep all dashboard content inside the screen */
+@media (max-width: 767px) {
+  .dash-content, .dash-content * { max-width: 100% !important; }
+  .dash-content img, .dash-content video, .dash-content canvas { height: auto; }
+  /* wide tables scroll inside their own box instead of breaking the page */
+  .dash-content table { display: block; overflow-x: auto; -webkit-overflow-scrolling: touch; white-space: nowrap; }
+  /* rows of cards / buttons wrap to next line instead of overflowing */
+}
+
