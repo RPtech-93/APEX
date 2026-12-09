@@ -1,7 +1,8 @@
 "use client";
 // Admin → All Users → Access: which pages and agents one user may open (backend services/page_access.py).
 // Sales Intelligence: no access / all brands / assigned brands only (+ the brand picker).
-// Tools: My Files, PDF Extractor, Inventory Hub. Agents: any agent, on top of the user's team.
+// Tools: My Files, PDF Extractor, Inventory Hub. Agents are in their own column (AgentAccessSelect.js);
+// saving here sends the agent:<id> grants back unchanged.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
@@ -11,16 +12,13 @@ const muted = { color: "var(--app-text-muted)" };
 
 export function accessSummary(acc, options) {
   if (!acc) return "…";
-  if (acc.all) return "Full access (role)";
+  if (acc.all) return "All pages (role)";
   const items = acc.items || [];
   const parts = [];
   if (items.includes("sales:all")) parts.push("Sales: all brands");
   else if (items.includes("sales:brands")) parts.push("Sales: own brands");
   const tools = items.filter(i => i.startsWith("page:")).length;
   if (tools) parts.push(`${tools} tool${tools > 1 ? "s" : ""}`);
-  const agents = new Set([...items.filter(i => i.startsWith("agent:")).map(i => i.slice(6)), ...(acc.team_agents || [])]);
-  const enabledAgents = (options?.agents || []).filter(a => a.enabled && agents.has(a.id)).length;
-  if (enabledAgents) parts.push(`${enabledAgents} agent${enabledAgents > 1 ? "s" : ""}`);
   return parts.length ? parts.join(" · ") : "No extra access";
 }
 
@@ -105,7 +103,6 @@ export default function AccessDropdown({ user, access, options, onSaved, disable
   const [err, setErr] = useState("");
 
   const isAll = !!access?.all;
-  const teamAgents = new Set(access?.team_agents || []);
   const sales = items.includes("sales:all") ? "all" : items.includes("sales:brands") ? "brands" : "";
 
   function place() {
@@ -178,7 +175,7 @@ export default function AccessDropdown({ user, access, options, onSaved, disable
   return (
     <>
       <button ref={btnRef} type="button" disabled={disabled || !access} onClick={toggleOpen} aria-expanded={open} aria-haspopup="dialog"
-        title="Pages and agents this user can open"
+        title="Pages this user can open"
         style={{ display: "inline-flex", alignItems: "center", gap: 6, maxWidth: 220, fontSize: 12, fontWeight: 600, padding: "4px 8px", borderRadius: 6,
           background: "var(--app-bg)", ...text, border: "1px solid var(--app-border)", cursor: disabled || !access ? "default" : "pointer" }}>
         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{summary}</span>
@@ -198,8 +195,8 @@ export default function AccessDropdown({ user, access, options, onSaved, disable
           <div style={{ overflowY: "auto", flex: "1 1 auto" }}>
             {isAll ? (
               <div style={{ padding: "10px 14px", borderTop: "1px solid var(--app-border)", fontSize: 12.5, ...muted }}>
-                Role <strong style={text}>{user.role}</strong> already opens every page and agent, with Sales for all brands.
-                Change the role to employee to choose access item by item.
+                Role <strong style={text}>{user.role}</strong> already opens every page, with Sales for all brands.
+                Agents are chosen in the Agent access column.
               </div>
             ) : (
               <>
@@ -216,18 +213,6 @@ export default function AccessDropdown({ user, access, options, onSaved, disable
                   {(options?.pages || []).map(p => (
                     <Choice key={p.id} type="checkbox" checked={items.includes(`page:${p.id}`)} onChange={() => toggle(`page:${p.id}`)} label={p.label} />
                   ))}
-                </Section>
-
-                <Section title="Agents">
-                  {(options?.agents || []).length === 0 && <p style={{ ...muted, fontSize: 12, margin: 0 }}>No agents configured.</p>}
-                  {(options?.agents || []).map(a => {
-                    const viaTeam = teamAgents.has(a.id);
-                    return (
-                      <Choice key={a.id} type="checkbox" disabled={viaTeam || !a.enabled}
-                        checked={viaTeam || items.includes(`agent:${a.id}`)} onChange={() => toggle(`agent:${a.id}`)}
-                        label={a.name} note={!a.enabled ? "switched off" : viaTeam ? "via team" : ""} />
-                    );
-                  })}
                 </Section>
               </>
             )}

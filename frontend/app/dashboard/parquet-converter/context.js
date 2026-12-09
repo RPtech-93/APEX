@@ -8,9 +8,16 @@ import * as XLSX from "xlsx";
 import { useSession } from "next-auth/react";
 
 export const LARGE_FILE_THRESHOLD = 10 * 1024 * 1024;
-const CHUNK_SIZE = 8 * 1024 * 1024;                 // backend accepts up to 10 MB per chunk
-const MAX_CSV_BYTES = 2 * 1024 * 1024 * 1024;       // big CSV/TSV are streamed on the server
-const MAX_OTHER_BYTES = 500 * 1024 * 1024;          // Excel/JSON are parsed in memory
+// Fallbacks only — the real numbers come from GET /parquet/limits (backend env PARQUET_MAX_BYTES etc.)
+const DEFAULT_LIMITS = {
+  max_bytes: 5 * 1024 * 1024 * 1024,        // CSV / TSV / .xlsx / .zip — streamed on the server
+  inmem_max_bytes: 500 * 1024 * 1024,       // .xls / .json — parsed in memory
+  chunk_bytes: 8 * 1024 * 1024,
+  browser_max_bytes: 10 * 1024 * 1024,
+  stream_exts: [".csv", ".tsv", ".xlsx", ".xlsm", ".zip"],
+};
+const BLOB_MAX = 300 * 1024 * 1024;          // bigger results are downloaded directly, not held in the tab
+const RESUME_KEY = "parquet_resume_v1";
 const HISTORY_MAX = 20;
 export const VIEW_PAGE_SIZE = 100;
 const VIEWER_FILE = "apex_viewer.parquet";
@@ -23,6 +30,14 @@ function inferType(v) {
   if (!isNaN(v) && v !== "") return "float";
   return "string";
 }
+
+function fmtBytes(n) {
+  return n >= 1073741824 ? `${(n / 1073741824).toFixed(1)} GB` : `${Math.round(n / 1048576)} MB`;
+}
+function extOf(name) { const m = /\.[^.]+$/.exec(name || ""); return m ? m[0].toLowerCase() : ""; }
+function loadResume() { try { return JSON.parse(localStorage.getItem(RESUME_KEY) || "{}"); } catch { return {}; } }
+function saveResume(map) { try { localStorage.setItem(RESUME_KEY, JSON.stringify(map)); } catch { } }
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 function historyKey(email) { return `parquet_history_v2_${email}`; }
 function loadHistory(email) {
@@ -77,6 +92,20 @@ export function ParquetConverterProvider({ children }) {
   const [forgeStep, setForgeStep] = useState("");
   const [forgeDuration, setForgeDuration] = useState(null);
 
+  // Errors (shown as a banner on the page, not as browser alerts)
+  const [error, setError] = useState(null);
+  const limitsRef = useRef(DEFAULT_LIMITS);
+  const [limits, setLimits] = useState(DEFAULT_LIMITS);
+
+  // Server job (big files): id, output files, save-to-My-Files state
+  const jobRef = useRef(null);
+  const [jobOutputs, setJobOutputs] = useState(null);   // [{name, rows, cols, size, url, source, sheet}]
+  const [jobInfo, setJobInfo] = useState(null);         // {rows, padded, joined, joined_cols, skipped, seconds}
+  const [saveState, setSaveState] = useState({});
+  const savedIdsRef = useRef({});                       // {all|index|"blob"|"sheet<i>": My Files id} — no duplicate saves       // {all|index: "saving"|"saved"|error message}
+  const [resumeNote, setResumeNote] = useState("");
+  const [forgeStartedAt, setForgeStartedAt] = useState(null);
+
   // Data
   const [data, setData] = useState([]);
   const [schema, setSchema] = useState([]);
@@ -116,6 +145,10 @@ export function ParquetConverterProvider({ children }) {
   // ref makes repeat calls (e.g. re-visiting the page) a no-op.
   const engineStartedRef = useRef(false);
   const ensureEngine = useCallback(() => {
+    fetch("/parquet/limits", { cache: "no-store" })
+      .then(r => (r.ok ? r.json() : null))
+      .then(l => { if (l && l.max_bytes) { limitsRef.current = { ...DEFAULT_LIMITS, ...l }; setLimits(limitsRef.current); } })
+      .catch(() => { });
     if (engineStartedRef.current) return;
     engineStartedRef.current = true;
     (async () => {
@@ -158,7 +191,7 @@ export function ParquetConverterProvider({ children }) {
   // ── Process (browser) ──────────────────────────────────────────────────────
   function processData(json, fileInfo) {
     stopLoadTimer();
-    if (!json.length) { setStage("upload"); alert("Dataset is empty."); return; }
+    if (!json.length) { setStage("upload"); setError("The file has no rows."); return; }
     const keys = Object.keys(json[0]);
     setData(json);
     setSchema(keys.map(k => ({ name: k, orig: k, type: inferType(json.find(r => r[k] !== "")?.[k]) })));
@@ -167,77 +200,147 @@ export function ParquetConverterProvider({ children }) {
   }
 
   // ── Chunked server upload ──────────────────────────────────────────────────
+  // Resumable: the upload id is remembered per file (name + size + date), so picking the same file
+  // again after a network drop sends only the missing chunks. Each chunk is retried 4 times.
   async function uploadToServer(file) {
     abortRef.current = false;
-    const isCsv = /\.(csv|tsv)$/i.test(file.name);
-    const limit = isCsv ? MAX_CSV_BYTES : MAX_OTHER_BYTES;
+    setError(null); setResumeNote("");
+    const L = limitsRef.current;
+    const ext = extOf(file.name);
+    const streamed = L.stream_exts.includes(ext);
+    const limit = streamed ? L.max_bytes : L.inmem_max_bytes;
     if (file.size > limit) {
-      alert(`File too large: ${(file.size / 1048576).toFixed(0)} MB. Max ${isCsv ? "2 GB for CSV/TSV" : "500 MB for Excel/JSON"}.`);
+      setError(`File too large: ${fmtBytes(file.size)}. The limit for ${ext || "this"} files is ${fmtBytes(limit)}.`
+        + (streamed ? "" : ` Save it as .xlsx or CSV (or zip it) to convert files up to ${fmtBytes(L.max_bytes)}.`));
       return;
     }
-    const uploadId = Math.random().toString(36).substring(2) + Date.now().toString(36);
-    const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+    const CHUNK = L.chunk_bytes;
+    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK));
     const baseName = file.name.replace(/\.[^/.]+$/, "");
+    const fp = `${userEmail || ""}|${file.name}|${file.size}|${file.lastModified}`;
+
+    // resume an earlier, unfinished upload of the same file
+    const resume = loadResume();
+    let uploadId = resume[fp];
+    let have = new Set();
+    if (uploadId) {
+      try {
+        const r = await fetch(`/parquet/chunks/${uploadId}`, { cache: "no-store" });
+        const j = await r.json();
+        if (r.ok && !j.started && j.total_chunks === totalChunks) {
+          for (const i of j.received) {
+            const want = i === totalChunks - 1 ? file.size - i * CHUNK : CHUNK;
+            if (j.sizes[String(i)] === want) have.add(i);
+          }
+        } else uploadId = null;
+      } catch { uploadId = null; }
+    }
+    if (!uploadId) {
+      uploadId = Math.random().toString(36).substring(2) + Date.now().toString(36);
+      have = new Set();
+    }
+    resume[fp] = uploadId; saveResume(resume);
+    jobRef.current = uploadId;
 
     setCurrentFile({ name: baseName + ".parquet", size: file.size, originalName: file.name, parseMs: 0 });
-    setTotalUploadBytes(file.size); setUploadedBytes(0); setUploadProgress(0);
+    setTotalUploadBytes(file.size); setJobOutputs(null); setJobInfo(null); setSaveState({}); savedIdsRef.current = {};
+    setResult(null); setMultiSheets(null);
+    let bytesSent = 0;
+    for (const i of have) bytesSent += Math.min(CHUNK, file.size - i * CHUNK);
+    if (have.size) setResumeNote(`Resuming — ${fmtBytes(bytesSent)} was already uploaded earlier.`);
+    setUploadedBytes(bytesSent); setUploadProgress(Math.round((bytesSent / Math.max(file.size, 1)) * 100));
     setStage("uploading");
 
-    let bytesSent = 0;
     for (let i = 0; i < totalChunks; i++) {
       if (abortRef.current) return;
-      const start = i * CHUNK_SIZE, end = Math.min(start + CHUNK_SIZE, file.size);
-      const fd = new FormData();
-      fd.append("upload_id", uploadId);
-      fd.append("chunk_index", String(i));
-      fd.append("total_chunks", String(totalChunks));
-      fd.append("filename", file.name);
-      fd.append("file_size", String(file.size));
-      fd.append("chunk", file.slice(start, end), file.name);
-      try {
-        const res = await fetch("/parquet/chunk", { method: "POST", body: fd });
-        if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error || `Chunk ${i} failed`); }
-      } catch (e) { setStage("upload"); alert("Upload failed: " + e.message); return; }
+      if (have.has(i)) continue;
+      const start = i * CHUNK, end = Math.min(start + CHUNK, file.size);
+      let lastErr = null;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        if (abortRef.current) return;
+        if (attempt) await sleep(1000 * 2 ** (attempt - 1));     // 1, 2, 4, 8 s
+        const fd = new FormData();
+        fd.append("upload_id", uploadId);
+        fd.append("chunk_index", String(i));
+        fd.append("total_chunks", String(totalChunks));
+        fd.append("filename", file.name);
+        fd.append("file_size", String(file.size));
+        fd.append("chunk", file.slice(start, end), file.name);
+        try {
+          const res = await fetch("/parquet/chunk", { method: "POST", body: fd });
+          if (res.ok) { lastErr = null; break; }
+          const e = await res.json().catch(() => ({}));
+          lastErr = new Error(e.error || `Server answered ${res.status}`);
+          if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) break;  // won't fix itself
+        } catch (e) { lastErr = new Error("Network problem — " + e.message); }
+      }
+      if (lastErr) {
+        setStage("upload");
+        setError(`Upload stopped at ${Math.round((bytesSent / file.size) * 100)}%: ${lastErr.message}. `
+          + "Select the same file again to continue from where it stopped.");
+        return;
+      }
       bytesSent += (end - start);
       setUploadedBytes(bytesSent);
       setUploadProgress(Math.round((bytesSent / file.size) * 100));
     }
 
     setStage("server-processing");
-    setForgeStep(""); setForgeProgress(0);
+    setForgeStep(""); setForgeProgress(0); setForgeStartedAt(Date.now());
     const t0 = Date.now();
     try {
       const fd = new FormData();
       fd.append("upload_id", uploadId);
       let res = await fetch("/parquet/convert", { method: "POST", body: fd });
       if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error || `Server error ${res.status}`); }
+      delete resume[fp]; saveResume(resume);                  // fully uploaded — nothing left to resume
 
-      // Big CSV/TSV: converted in the background on the server — poll, then download the result
+      // Streamed on the server in the background — poll, then show/download the result(s)
       if (res.status === 202) {
         const { job } = await res.json();
-        let misses = 0;
+        let misses = 0, st;
         for (;;) {
           if (abortRef.current) return;
-          await new Promise(r => setTimeout(r, 2000));
-          let st;
+          await sleep(1500);
           try {
             const sr = await fetch(`/parquet/status/${job}`, { cache: "no-store" });
             st = await sr.json();
             if (!sr.ok) throw new Error(st.error || `Status ${sr.status}`);
             misses = 0;
           } catch (e) {
-            if (++misses >= 15) throw e;            // ~30 s of failed polls in a row
+            if (++misses >= 20) throw new Error("Lost contact with the server while converting (" + e.message + ")");
             continue;
           }
           setForgeStep(st.step || ""); setForgeProgress(st.progress || 0);
-          if (st.state === "error") throw new Error(st.error || "Conversion failed");
+          if (st.state === "error" || st.state === "cancelled") throw new Error(st.error || "Conversion failed");
           if (st.state === "done") break;
         }
-        setForgeStep("Downloading Parquet"); setForgeProgress(100);
-        res = await fetch(`/parquet/result/${job}`);
-        if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error || `Download failed ${res.status}`); }
+        const outs = (st.outputs || []).map((o, i) => ({ ...o, url: `/parquet/result/${job}?file=${i}` }));
+        const totalSize = outs.reduce((a, o) => a + (o.size || 0), 0);
+        const duration = Date.now() - t0;
+        setJobOutputs(outs);
+        setJobInfo({ rows: st.rows, cols: st.cols, padded: st.padded || 0, joined: st.joined || 0,
+          joined_cols: st.joined_cols || {}, skipped: st.skipped || [], seconds: st.seconds });
+        const entry = { id: uploadId, filename: outs.length === 1 ? outs[0].name : `${baseName} (${outs.length} files)`, originalName: file.name, date: new Date().toISOString(), rows: st.rows, originalSize: file.size, parquetSize: totalSize, method: "server", duration };
+        if (userEmail) { saveHistory(userEmail, entry); setHistory(loadHistory(userEmail)); }
+        setForgeDuration(duration);
+        if (outs.length === 1 && outs[0].size <= BLOB_MAX) {
+          // small enough to keep in the tab → Viewer / Validate work on it
+          setForgeStep("Downloading Parquet"); setForgeProgress(100);
+          const r2 = await fetch(outs[0].url);
+          if (!r2.ok) { const e = await r2.json().catch(() => ({})); throw new Error(e.error || `Download failed ${r2.status}`); }
+          const blob = await r2.blob();
+          setCurrentFile(prev => ({ ...prev, name: outs[0].name }));
+          setResult({ url: URL.createObjectURL(blob), beforeSize: file.size, afterSize: blob.size, rowCount: st.rows, isValid: true, serverMode: true });
+        } else {
+          setCurrentFile(prev => ({ ...prev, name: outs.length === 1 ? outs[0].name : `${baseName} (${outs.length} files)` }));
+          setResult({ directUrl: outs.length === 1 ? outs[0].url : null, beforeSize: file.size, afterSize: totalSize, rowCount: st.rows, isValid: true, serverMode: true, isJobMulti: outs.length > 1 });
+        }
+        setStage("success");
+        return;
       }
 
+      jobRef.current = null;                    // in-memory path: the server already removed the upload
       const contentType = res.headers.get("Content-Type") || "";
       const duration = Date.now() - t0;
 
@@ -279,12 +382,84 @@ export function ParquetConverterProvider({ children }) {
       setResult({ url, beforeSize: file.size, afterSize: blob.size, rowCount: null, isValid: true, serverMode: true });
       setForgeDuration(duration);
       setStage("success");
-    } catch (e) { setStage("upload"); alert("Server conversion failed: " + e.message); }
+    } catch (e) {
+      if (abortRef.current) return;
+      setStage("upload");
+      setError("Server conversion failed: " + e.message);
+    }
+  }
+
+  // Cancel button (upload or server conversion): stop polling and tell the server to stop + clean up
+  function cancelServerJob() {
+    abortRef.current = true;
+    const id = jobRef.current;
+    if (id && stage === "server-processing") fetch(`/parquet/cleanup/${id}`, { method: "POST" }).catch(() => { });
+    setStage("upload");
+  }
+
+  async function saveToMyFiles(which = "all") {
+    const id = jobRef.current;
+    if (!id) return;
+    const single = which === "all" && jobOutputs?.length === 1 ? 0 : which;
+    if (savedIdsRef.current[single]?.length) {             // already put in My Files by "Analyse in Chat"
+      setSaveState(s => ({ ...s, [which]: "saved" }));
+      return savedIdsRef.current[single];
+    }
+    setSaveState(s => ({ ...s, [which]: "saving" }));
+    try {
+      const r = await fetch(`/parquet/save/${id}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ file: which }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `Server answered ${r.status}`);
+      savedIdsRef.current[which] = (j.saved || []).map(f => f.id);
+      if (which === "all" && (j.saved || []).length === 1) savedIdsRef.current[0] = [j.saved[0].id];
+      setSaveState(s => ({ ...s, [which]: "saved" }));
+      return savedIdsRef.current[which];
+    } catch (e) {
+      setSaveState(s => ({ ...s, [which]: e.message }));
+      throw e;
+    }
+  }
+
+  // Analysis button: put the Parquet in My Files (once) and return its id, so the page can open
+  // My Files chat with that file already selected. which = output index | "sheet<i>" | undefined.
+  async function analyseInChat(which) {
+    const key = which === undefined ? (jobOutputs?.length === 1 ? 0 : "blob") : which;
+    if (savedIdsRef.current[key]?.length) return savedIdsRef.current[key][0];
+    setSaveState(s => ({ ...s, ["an_" + key]: "saving" }));
+    try {
+      let id;
+      if (jobRef.current && typeof key === "number" && jobOutputs?.[key]) {
+        id = (await saveToMyFiles(key))[0];
+        if (jobOutputs.length === 1) setSaveState(s => ({ ...s, all: "saved" }));
+      } else {
+        // converted in the in-memory path → upload the Parquet bytes we already hold
+        const sheetIdx = typeof key === "string" && key.startsWith("sheet") ? Number(key.slice(5)) : null;
+        const src = sheetIdx !== null ? multiSheets?.[sheetIdx] : { url: result?.url, filename: currentFile?.name };
+        if (!src?.url) throw new Error("The converted file is no longer in this tab. Convert it again.");
+        const blob = await (await fetch(src.url)).blob();
+        const fd = new FormData();
+        fd.append("file", new File([blob], src.filename || "data.parquet", { type: "application/octet-stream" }));
+        const r = await fetch("/api/filehub/upload", { method: "POST", credentials: "include", body: fd });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok || !j.ok) throw new Error(j.error || `Upload failed (${r.status})`);
+        id = j.file?.id || j.id || j.entry?.id;
+        if (!id) throw new Error("My Files did not return the new file id");
+        savedIdsRef.current[key] = [id];
+      }
+      setSaveState(s => ({ ...s, ["an_" + key]: "saved" }));
+      return id;
+    } catch (e) {
+      setSaveState(s => ({ ...s, ["an_" + key]: e.message }));
+      throw e;
+    }
   }
 
   // ── Handle file ────────────────────────────────────────────────────────────
   const handleFile = useCallback((file) => {
-    if (file.size > LARGE_FILE_THRESHOLD) { uploadToServer(file); return; }
+    setError(null);
+    // Every file goes to the server converter. The old in-browser path (SheetJS) changed data:
+    // 000123 → 123, 19-digit IDs rounded, 01/04/2025 read as 4 January, only the first sheet kept.
+    uploadToServer(file); return;
     const parsedName = file.name.replace(/\.[^/.]+$/, "") + ".parquet";
     setCurrentFile({ name: parsedName, size: file.size, originalName: file.name, parseMs: 0 });
     startLoadTimer(file.name);
@@ -294,7 +469,7 @@ export function ParquetConverterProvider({ children }) {
       try {
         const wb = XLSX.read(new Uint8Array(e.target.result), { type: "array", cellDates: true });
         processData(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: "" }), { parseMs: Date.now() - t0 });
-      } catch (err) { stopLoadTimer(); setStage("upload"); alert("Format not supported: " + err.message); }
+      } catch (err) { stopLoadTimer(); setStage("upload"); setError("This file could not be read: " + err.message); }
     };
     reader.readAsArrayBuffer(file);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -310,10 +485,15 @@ export function ParquetConverterProvider({ children }) {
     try {
       let json;
       if (fmt === "json") { json = JSON.parse(txt); if (!Array.isArray(json)) json = [json]; }
+      else if (txt.includes("\n")) {
+        stopLoadTimer(); setShowPaste?.(false);
+        uploadToServer(new File([txt + "\n"], "pasted_data.csv", { type: "text/csv", lastModified: Date.now() }));
+        return;
+      }
       else { const wb = XLSX.read(txt, { type: "string" }); json = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: "" }); }
       setCurrentFile({ name: "pasted_data.parquet", size: txt.length, originalName: "Raw Paste", parseMs: 0 });
       processData(json, { parseMs: Date.now() - t0 });
-    } catch (e) { stopLoadTimer(); setStage("upload"); alert("Parsing failed: " + e.message); }
+    } catch (e) { stopLoadTimer(); setStage("upload"); setError("Parsing failed: " + e.message); }
   }
 
   function loadDemoData() {
@@ -337,7 +517,7 @@ export function ParquetConverterProvider({ children }) {
 
   // ── Forge (DuckDB browser) ─────────────────────────────────────────────────
   async function forgeParquet() {
-    if (!dbReady || !dbRef.current) { alert("Engine is still warming up…"); return; }
+    if (!dbReady || !dbRef.current) { setError("The browser engine is still loading. Try again in a few seconds."); return; }
     const t0 = Date.now();
     setForgeProgress(0); setForgeStep("Preparing…"); setForgeDuration(null); setStage("forging");
     try {
@@ -374,14 +554,14 @@ export function ParquetConverterProvider({ children }) {
       setTimeout(() => setStage("success"), 400);
     } catch (e) {
       console.error(e); setStage("editor"); setForgeProgress(0);
-      alert("Forging failed: " + e.message);
+      setError("Conversion failed: " + e.message);
     }
   }
 
   // ── Viewer ─────────────────────────────────────────────────────────────────
   async function openViewer() {
     if (!result?.url) return;
-    if (!dbReady || !dbRef.current) { alert("Browser engine is still loading. Please wait a moment and try again."); return; }
+    if (!dbReady || !dbRef.current) { setError("The browser engine is still loading. Try again in a few seconds."); return; }
     setViewCols([]); setViewRows([]); setViewTotal(0);
     setViewPage(0); setViewSort({ col: null, dir: "ASC" }); setViewSearch("");
     viewColsRef.current = [];
@@ -393,7 +573,7 @@ export function ParquetConverterProvider({ children }) {
       await dbRef.current.registerFileBuffer(VIEWER_FILE, new Uint8Array(buf));
       await runViewQuery(0, { col: null, dir: "ASC" }, "");
     } catch (e) {
-      console.error(e); setStage("success"); alert("Could not open viewer: " + e.message);
+      console.error(e); setStage("success"); setError("Could not open the viewer: " + e.message);
     } finally {
       setViewLoading(false);
     }
@@ -447,7 +627,7 @@ export function ParquetConverterProvider({ children }) {
   // ── Validation ─────────────────────────────────────────────────────────────
   async function openValidation() {
     if (!result?.url) return;
-    if (!dbReady || !dbRef.current) { alert("Browser engine is still loading. Please wait a moment."); return; }
+    if (!dbReady || !dbRef.current) { setError("The browser engine is still loading. Try again in a few seconds."); return; }
     setValidationData(null);
     setStage("validating");
     try {
@@ -497,18 +677,20 @@ export function ParquetConverterProvider({ children }) {
     } catch (e) {
       console.error(e);
       setStage("success");
-      alert("Validation failed: " + e.message);
+      setError("Validation failed: " + e.message);
     }
   }
 
   // ── Misc ───────────────────────────────────────────────────────────────────
   function downloadResult() {
-    if (!result) return;
-    const a = document.createElement("a"); a.href = result.url; a.download = currentFile.name;
+    if (!result || !(result.url || result.directUrl)) return;
+    const a = document.createElement("a"); a.href = result.url || result.directUrl; a.download = currentFile.name;
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
   }
 
   function resetAll() {
+    if (jobRef.current) { fetch(`/parquet/cleanup/${jobRef.current}`, { method: "POST" }).catch(() => { }); jobRef.current = null; }
+    setJobOutputs(null); setJobInfo(null); setSaveState({}); savedIdsRef.current = {}; setError(null); setResumeNote("");
     setStage("upload"); setData([]); setSchema([]); setResult(null); setMultiSheets(null);
     setSearch(""); setShowPaste(false); setPasteText("");
     setForgeProgress(0); setForgeStep(""); setForgeDuration(null);
@@ -535,7 +717,9 @@ export function ParquetConverterProvider({ children }) {
     pasteText, setPasteText, search, setSearch,
     loadingFileName, loadElapsed,
     uploadProgress, uploadedBytes, totalUploadBytes, abortRef,
-    forgeProgress, forgeStep, forgeDuration,
+    forgeProgress, forgeStep, forgeDuration, forgeStartedAt,
+    error, setError, limits, resumeNote,
+    jobOutputs, jobInfo, saveState, saveToMyFiles, analyseInChat, cancelServerJob,
     data, schema, currentFile, result, multiSheets,
     history, showHistory, setShowHistory,
     viewCols, viewRows, viewTotal, viewPage, viewSort, setViewSort, viewSearch, setViewSearch, viewLoading,

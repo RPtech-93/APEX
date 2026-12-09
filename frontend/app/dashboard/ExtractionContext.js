@@ -65,6 +65,8 @@ export function ExtractionProvider({ children }) {
   const [error, setError] = useState("");
   // Backend checks (rows-vs-total mismatch, fields not found) — per file.
   const [warnings, setWarnings] = useState([]);
+  // Insurance Financials: the Credit Agent workbook returned by /extract-financial
+  const [financialXlsx, setFinancialXlsx] = useState(null);
 
   // ── Per-file elapsed timer — a live-ticking counter (not just a static
   // "Processing…" label) so a genuinely slow scanned/OCR file still LOOKS
@@ -151,7 +153,32 @@ export function ExtractionProvider({ children }) {
     setError("");
     // Snapshot everything at call-time so the async loop is independent of re-renders
     const snapFiles = [...files];
-    const schema = { doc_fields: docFields, row_fields: rowFields, has_rows: hasRows, row_label: rowLabel, user_request: userRequest };
+    const schema = { doc_fields: docFields, row_fields: rowFields, has_rows: hasRows, row_label: rowLabel, user_request: userRequest, template: activeTemplate };
+
+    // Insurance Financials runs the Credit Agent engine on ALL files in one request
+    // (one company's years can come from several PDFs). Preview = the same run on file 1.
+    if (activeTemplate === "insurance_financial") {
+      const runFiles = previewOnly ? snapFiles.slice(0, 1) : snapFiles;
+      setPhase(previewOnly ? "previewing" : "extracting"); setProgress(5); setRows([]); setWarnings([]); setFinancialXlsx(null);
+      setProgressLabel(`Reading ${runFiles.length} file${runFiles.length !== 1 ? "s" : ""} with the Credit Agent engine…`);
+      startFileTimer();
+      const fd = new FormData();
+      runFiles.forEach(f => fd.append("pdf", f));
+      try {
+        const res = await fetch("/pdf-extractor/extract-financial", { method: "POST", credentials: "include", body: fd });
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+        const out = data.rows || [];
+        if (previewOnly) { setPreviewRows(out); setPhase("idle"); }
+        else {
+          setRows(out); setFinancialXlsx({ b64: data.xlsx_b64, name: data.file_name || "financial_summary.xlsx" });
+          setWarnings(out.filter(r => r.checks !== "verified").map(r => `${r.partner_name} ${r.fy}: ${r.checks}`));
+          setPhase("done");
+        }
+      } catch (e) { setError(`Financial extraction failed: ${e.message}`); setPhase("idle"); }
+      stopFileTimer(); setProgress(100); setProgressLabel("");
+      return;
+    }
 
     if (previewOnly) {
       setPhase("previewing"); setProgress(0); startFileTimer();
@@ -222,14 +249,25 @@ export function ExtractionProvider({ children }) {
     // Code/PAN header block + a metric-by-metric FY-comparison table with
     // ratios computed server-side), not the generic flat column table.
     if (activeTemplate === "insurance_financial") {
-      const res = await fetch("/pdf-extractor/download-excel-financial", {
+      if (!financialXlsx) return;
+      const bin = atob(financialXlsx.b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+      const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = financialXlsx.name; a.click();
+      return;
+    }
+
+    // Credit Note: ONE sheet, one row per PDF, with the file name as the last column.
+    if (activeTemplate === "credit_note") {
+      const res = await fetch("/pdf-extractor/download-excel-custom", {
         method: "POST", credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ rows }),
+        body: JSON.stringify({ all_data: { "Credit Notes": rows }, columns: [...displayCols, { key: "_source", label: "Filename", type: "text" }] }),
       });
       if (!res.ok) return;
       const blob = await res.blob();
-      const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "financial_summary.xlsx"; a.click();
+      const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "Credit_Notes_Data.xlsx"; a.click();
       return;
     }
 
@@ -252,7 +290,7 @@ export function ExtractionProvider({ children }) {
 
   function handleClear() {
     stopFileTimer();
-    setFiles([]); setRows([]); setPreviewRows([]); setError(""); setWarnings([]);
+    setFiles([]); setRows([]); setPreviewRows([]); setError(""); setWarnings([]); setFinancialXlsx(null);
     setPhase("idle"); setProgress(0); setProgressLabel("");
     setDocFields([]); setRowFields([]); setActiveTemplate(null);
     setNlText(""); setUserRequest("");

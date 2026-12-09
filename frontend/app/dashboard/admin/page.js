@@ -5,6 +5,7 @@ import { useSession } from "next-auth/react";
 import { useRouter } from "next/navigation";
 import { createPortal } from "react-dom";
 import AccessDropdown from "./AccessDropdown";
+import AgentAccessSelect from "./AgentAccessSelect";
 
 const ADMIN_ROLES = ["admin", "developer", "tester"];
 const VALID_ROLES = ["admin", "manager", "MD", "developer", "tester", "employee"];
@@ -300,7 +301,7 @@ export default function AdminPage() {
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
               <thead>
                 <tr style={{ borderBottom: "1px solid var(--app-border)" }}>
-                  {["Name", "Email", "Role", "Team", "Access", "Status", "Actions"].map(h => (
+                  {["Name", "Email", "Role", "Team", "Access", "Agent access", "Status", "Actions"].map(h => (
                     <th key={h} style={{ textAlign: "left", padding: "10px 14px", color: "var(--app-text-muted)", fontWeight: 600, fontSize: 11, textTransform: "uppercase", letterSpacing: 0.3 }}>{h}</th>
                   ))}
                 </tr>
@@ -339,6 +340,13 @@ export default function AdminPage() {
                         onSaved={(usr, acc) => {
                           setAccessMap(prev => ({ ...prev, [String(usr.id)]: acc }));
                           setToast(`Access saved for ${usr.email}`);
+                        }} />
+                    </td>
+                    <td style={{ padding: "10px 14px" }}>
+                      <AgentAccessSelect user={u} access={accessMap[String(u.id)]} options={accessOptions} disabled={busyId === u.id}
+                        onSaved={(usr, acc) => {
+                          setAccessMap(prev => ({ ...prev, [String(usr.id)]: acc }));
+                          setToast(`Agent access saved for ${usr.email}`);
                         }} />
                     </td>
                     <td style={{ padding: "10px 14px" }}><StatusBadge status={u.status} /></td>

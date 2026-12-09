@@ -47,6 +47,10 @@ def build_excel_custom(all_data: dict, columns: list) -> io.BytesIO:
                 c = ws.cell(row=ri, column=ci, value=val)
                 c.font = dfont; c.fill = fill; c.border = border
                 c.alignment = Alignment(vertical='center', wrap_text=(t == "text" and ci > 1))
+                if key in (row.get("_flags") or ()):   # set only by the Credit Note template's text check
+                    from openpyxl.comments import Comment
+                    c.fill = PatternFill('solid', start_color='FFF2A8')
+                    c.comment = Comment("Not found in the PDF text - please check against the PDF.", "Apex")
                 if t == "currency": c.number_format = '#,##0.00'
                 elif t == "number": c.number_format = '#,##0'
         for ci, key in enumerate(col_keys, 1):

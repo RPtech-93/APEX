@@ -329,11 +329,15 @@ def api_assign_brands(user_id):
 
 # ── Page / agent access (Admin → All Users → Access) — services/page_access.py ─────
 def _access_summary(user, agent_list):
+    """all = the role opens every PAGE (+ Sales all brands). Agents are separate (2026-11-26):
+    role_agents come from the role (agent full_access_roles), team_agents from the team, and
+    agent:<id> items are per-user grants (Agent access) — for any role, incl. all-page roles."""
     from services import agents, page_access
-    if user.role in page_access.ALL_ACCESS_ROLES:
-        return {"all": True, "items": [], "team_agents": [a["id"] for a in agent_list]}
-    return {"all": False, "items": page_access.granted_items(user.id),
-            "team_agents": [a["id"] for a in agent_list if a["enabled"] and agents.via_team(a, user)]}
+    enabled = [a for a in agent_list if a["enabled"]]
+    return {"all": user.role in page_access.ALL_ACCESS_ROLES,
+            "items": page_access.granted_items(user.id),
+            "role_agents": [a["id"] for a in enabled if agents.via_role(a, user.role)],
+            "team_agents": [a["id"] for a in enabled if agents.via_team(a, user)]}
 
 @admin_route("/access/options")
 def api_access_options():
@@ -342,7 +346,8 @@ def api_access_options():
     return jsonify({
         "sales_modes": [{"id": k, "label": v} for k, v in page_access.SALES_MODES.items()],
         "pages": [{"id": k, "label": v} for k, v in page_access.PAGES.items()],
-        "agents": [{"id": a["id"], "name": a["name"], "teams": a["teams"], "enabled": a["enabled"]}
+        "agents": [{"id": a["id"], "name": a["name"], "teams": a["teams"], "enabled": a["enabled"],
+                    "full_access_roles": a["full_access_roles"]}
                    for a in agents.all_agents()],
         "all_access_roles": sorted(page_access.ALL_ACCESS_ROLES),
     })

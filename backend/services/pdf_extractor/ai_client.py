@@ -376,6 +376,8 @@ Rules:
 - Do not invent data not present in the document
 - Use "" for missing fields — a blank is far better than a guessed value
 - For currency/number fields, return the numeric value only (no symbols)
+- Reference fields (PO number, order number, invoice number, SO number) must be the actual number/code as printed (e.g. "4500123456", "PO/26-27/0153"). NEVER return a phrase such as "As per below", "As per above", "Refer annexure", "See below", "Various" — that phrase means the real number is printed elsewhere (usually on or under each line item): find it there. Use "" if no number is printed anywhere.
+- Keep every field in its own key: never put a PO number, order number or serial number inside Description, and never put description text inside a number field.
 - Before finalizing, recount: for row-level tables, re-scan for any repeating row you may have skipped; missing a row is worse than including a borderline one. Repeat ALL rows found, do not truncate.
 
 Document text:
@@ -503,6 +505,8 @@ def _llm_fill_fields(header_text: str, fields: list) -> dict:
 check headers, title blocks, boxes in the top-right corner, and label/value pairs where the value is on the NEXT line
 or in a column under the label. Labels may be worded differently (e.g. "Invoice No" may appear as "Invoice Number",
 "Invoice #", "Inv. No", "Document No", "Bill No", "Our Ref"). Copy each value exactly as printed.
+Reference numbers (PO / order / invoice no) must be the actual number or code, never a phrase like
+"As per below" / "Refer annexure" - if the header says that, take the number printed on or under the line items.
 Use "" only if the value truly does not appear.
 
 Fields:
@@ -548,14 +552,19 @@ Text:
 
 
 # Bump when post-processing changes so stale (pre-fix) results aren't served.
-VERIFY_VERSION = "v1"
+VERIFY_VERSION = "v2"   # v2 2026-12-04: PO reference fix (ref_fields.py)
 
 
 def call_ai_custom(text: str, schema: dict, ocr_confidence: float = None, verify: bool = True) -> dict:
     """verify=False for the 3-page preview — totals/missing-row checks against a
     partial document would only raise false alarms."""
+    from services.pdf_extractor import ref_fields
+    schema = ref_fields.augment_schema(schema)   # also ask for the PO printed on each line
     if not verify:
-        return _call_ai_custom_raw(text, schema, ocr_confidence)
+        result = _call_ai_custom_raw(text, schema, ocr_confidence)
+        result = {"rows": [dict(r) for r in result.get("rows", [])], "doc_data": dict(result.get("doc_data") or {})}
+        ref_fields.clean_doc_refs(schema, result)
+        return ref_fields.fix_reference_fields(text, schema, result)
     from services.pdf_extractor.verify import verify_and_repair
     cache_key = f"pdfextract:verified:{VERIFY_VERSION}:" + hashlib.sha256(
         (text + json.dumps(schema, sort_keys=True)).encode("utf-8")).hexdigest()
@@ -564,11 +573,16 @@ def call_ai_custom(text: str, schema: dict, ocr_confidence: float = None, verify
         return cached
     result = _call_ai_custom_raw(text, schema, ocr_confidence)
     result = {"rows": [dict(r) for r in result.get("rows", [])], "doc_data": dict(result.get("doc_data") or {})}
+    ref_fields.clean_doc_refs(schema, result)     # "As per below" -> blank, so verify re-asks for it
     try:
         verify_and_repair(text, schema, result,
                           _llm_extract_rows(schema.get("row_fields", [])), _llm_fill_fields)
     except Exception as e:
         logger.error("verify_and_repair failed (returning unverified result): %s", e)
+    try:
+        ref_fields.fix_reference_fields(text, schema, result)
+    except Exception as e:
+        logger.error("fix_reference_fields failed: %s", e)
     _cache_set(cache_key, result)
     return result
 

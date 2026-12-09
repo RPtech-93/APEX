@@ -170,6 +170,9 @@ def is_stock_query(text: str) -> bool:
     """Stock report question? 'quantity' / 'qty' / 'available' alone are not enough when the
     question is clearly about sales ('category wise sales and quantity last month')."""
     lo = (text or "").lower()
+    from services.sap_receivables import is_receivables_query
+    if is_receivables_query(text):          # customer outstanding / overdue -> SAP receivables
+        return False
     if any(kw in lo for kw in _STOCK_STRONG):
         return True
     return any(kw in lo for kw in _STOCK_KEYWORDS) and not _SALES_WORDS.search(lo) \

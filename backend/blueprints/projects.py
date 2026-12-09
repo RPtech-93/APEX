@@ -298,6 +298,14 @@ def upload_to_project(pid: str):
         sf = f"{file_id}{ext}"
         with open(os.path.join(d, sf), "wb") as out: out.write(data)
         entry.update({"stored_as": "original", "stored_file": sf, "stored_size": len(data), "type": "document"})
+        if ext == ".parquet":    # a table, so data questions get computed answers (services/file_sql.py)
+            try:
+                import pyarrow.parquet as _pq
+                md = _pq.ParquetFile(os.path.join(d, sf)).metadata
+                entry.update({"stored_as": "parquet", "type": "tabular", "rows": md.num_rows, "cols": md.num_columns})
+            except Exception as e:
+                os.remove(os.path.join(d, sf))
+                return jsonify({"error": f"This is not a readable Parquet file ({str(e)[:120]})"}), 400
 
     with _files_lock(email, pid):
         files = _load_files(email, pid)
@@ -326,6 +334,12 @@ def delete_project_file(pid: str, fid: str):
                 os.remove(stored)
         except Exception as e:
             logger.warning("[Projects] Could not delete %s: %s", stored, e)
+        try:
+            for extra in (stored + ".profile.json", stored + ".facts.json"):   # file_sql caches
+                if os.path.exists(extra):
+                    os.remove(extra)
+        except OSError:
+            pass
         for sheet in entry.get("sheets", []):
             sheet_path = os.path.join(_project_dir(email, pid), sheet["stored_file"])
             try:
@@ -353,6 +367,168 @@ def download_project_file(pid: str, fid: str):
     return send_file(stored, as_attachment=True, download_name=entry["original_name"])
 
 
+# ── Big table files in a project: computed answers (services/file_sql.py) ───────
+def _big_table(d: str, files: list, user_input: str):
+    """The project's big single-table Parquet this question is about, or None (→ normal document chat)."""
+    if os.environ.get("FILE_SQL_ENABLED", "1") == "0":
+        return None
+    try:
+        import pyarrow.parquet as _pq
+        from services import file_sql
+    except Exception:
+        return None
+    cands = []
+    for e in files:
+        fp = os.path.join(d, e.get("stored_file", ""))
+        if e.get("sheets") or not fp.endswith(".parquet") or not os.path.exists(fp):
+            continue
+        try:
+            pf = _pq.ParquetFile(fp)
+            if "_sheet" in pf.schema_arrow.names or pf.metadata.num_rows < file_sql.MIN_ROWS:
+                continue
+            cands.append((pf.metadata.num_rows, e, fp))
+        except Exception:
+            continue
+    if not cands:
+        return None
+    low = user_input.lower()
+    named = [c for c in cands if os.path.splitext(c[1]["original_name"])[0].lower() in low]
+    rows, entry, fp = max(named or cands, key=lambda c: c[0])
+    return entry, fp
+
+
+def _project_glossary(d: str, files: list, skip_fp: str) -> dict:
+    """Column meanings from any 'technical name → display name' sheet in the project (e.g. technicalNames.xlsx)."""
+    from services import file_sql
+    out = {}
+    for e in files:
+        fp = os.path.join(d, e.get("stored_file", ""))
+        if fp != skip_fp and fp.endswith(".parquet") and e.get("type") == "tabular" and (e.get("rows") or 0) <= 5000:
+            out.update(file_sql.mapping_from_table(fp))
+    return out
+
+
+def _table_answer_stream(email: str, pid: str, d: str, files: list, big, user_input: str):
+    import queue, threading
+    from services import file_sql
+    from services import sap_sales_query as ssq
+    entry, fp = big
+    name = entry["original_name"]
+    status = lambda m: f"data: {json.dumps({'status': m})}\n\n"
+    history = _load_history(email, pid)
+    previous = None
+    if file_sql.is_follow_up(user_input):
+        last = next((h for h in reversed(history) if h.get("role") == "ai" and h.get("sql")), None)
+        if last:
+            prev_q = next((h.get("text") for h in reversed(history[:history.index(last)]) if h.get("role") == "user"), "")
+            previous = {"q": prev_q, "sql": last["sql"], "report": last.get("report")}
+    glossary = _project_glossary(d, files, fp)
+    yield status(f"Reading the columns of {name}..." if os.path.exists(fp + ".profile.json")
+                 else f"Learning the columns of {name} (first question only)...")
+
+    events, box = queue.Queue(), {}
+
+    def work():
+        try:
+            box["res"] = file_sql.run_question(fp, name, ssq.english_periods(user_input), previous,
+                                               step=lambda l: events.put(l), glossary=glossary)
+        except Exception as exc:
+            logger.exception("[FileSQL] project %s crashed on %s", pid, name)
+            box["res"] = {"ok": False, "error": f"Something went wrong while computing the answer ({str(exc)[:200]})."}
+        finally:
+            events.put(None)
+
+    threading.Thread(target=work, daemon=True).start()
+    while True:
+        try:
+            label = events.get(timeout=10)
+        except queue.Empty:
+            yield ": hb\n\n"
+            continue
+        if label is None:
+            break
+        yield status(label)
+    res = box["res"]
+
+    saved_file, sql, report_name = None, None, None
+    if res.get("nosql"):
+        # about the file itself → answer from the exact column profile (no file saving offered)
+        yield status("Analyzing the file...")
+        try:
+            ctx = file_sql.overview_context(fp, name, glossary=glossary)
+            other = [e["original_name"] for e in files if os.path.join(d, e.get("stored_file", "")) != fp]
+            if other:
+                ctx += "\n\nOther files in this project: " + ", ".join(other)
+            text = llm_client.chat_text(
+                llm_config.DEFAULT_MODEL,
+                [{"role": "system", "content": file_sql.OVERVIEW_PROMPT + ctx},
+                 {"role": "user", "content": user_input}],
+                precise=True, options={"temperature": 0.1, "num_ctx": llm_config.LLM_CONTEXT_TOKENS, "num_predict": 1500},
+                timeout=300).strip()
+            text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).split("\nFOLLOWUP:")[0].strip()
+            text = re.sub(r"\[SAVE:[^\]]*\][\s\S]*$", "", text).strip()
+        except Exception as exc:
+            logger.error("[FileSQL] overview failed: %s", exc)
+            text = "⚠️ AI service unavailable — please try again."
+    elif res.get("ok"):
+        sql = res.get("base_sql") or res["sql"]
+        report_name = res.get("report")
+        text = file_sql.to_markdown(res, name)
+        if (file_sql.wants_export(user_input) or res.get("report")) and res["rows"]:
+            yield status("Writing the Excel file...")
+            try:
+                saved_file = _save_table_excel(email, pid, res, name, user_input)
+                text += file_sql.export_note(res, saved_file.get("rows", 0), "this project", saved_file["original_name"])
+            except Exception as exc:
+                logger.warning("[FileSQL] project Excel export failed: %s", exc)
+                text += f"\n\n_Could not save the Excel file: {str(exc)[:150]}_"
+        # "why / insights / recommendations" → exact table + short explanation (same as My Files)
+        if res["rows"] and not res.get("report") and file_sql.wants_explanation(user_input):
+            yield status("Writing the explanation (figures checked against the data)...")
+            try:
+                expl = file_sql.checked_explanation(fp, name, user_input, text, llm_config.DEFAULT_MODEL,
+                                                    glossary=glossary, res=res)
+                if expl:
+                    text += "\n\n### What this means\n\n" + expl
+            except Exception as exc:
+                logger.warning("[FileSQL] project explanation failed: %s", exc)
+    else:
+        text = "⚠️ " + res.get("error", "Could not answer this question.")
+        if res.get("sql"):
+            text += f"\n\n**Last query tried:**\n\n```sql\n{res['sql']}\n```"
+
+    ts = datetime.now(timezone.utc).isoformat()
+    history.append({"role": "user", "text": user_input, "time": ts})
+    history.append({"role": "ai", "text": text, "time": ts, "saved_file": saved_file, "sql": sql,
+                    "report": report_name})
+    _save_history(email, pid, history)
+    yield f"data: {json.dumps({'t': text})}\n\n"
+    yield f"data: {json.dumps({'done': True, 'clean': text, 'saved_file': saved_file})}\n\n"
+
+
+def _save_table_excel(email: str, pid: str, res: dict, source_name: str, question: str) -> dict:
+    from services import file_sql
+    base = re.sub(r"[^\w\-]+", "_", os.path.splitext(source_name)[0])[:30].strip("_") or "file"
+    words = re.sub(r"[^\w]+", "_", question.lower())[:40].strip("_")
+    file_id = uuid.uuid4().hex[:16]
+    d = _project_dir(email, pid)
+    stored = f"{file_id}.xlsx"
+    written = file_sql.write_excel(res, os.path.join(d, stored))
+    size = os.path.getsize(os.path.join(d, stored))
+    nice = (re.sub(r"\W+", "_", res["report"]) if res.get("report") else base) + f"_{words}.xlsx"
+    entry = {"id": file_id, "original_name": nice, "original_size": size, "ext": ".xlsx",
+             "created": datetime.now(timezone.utc).isoformat(), "stored_as": "original", "stored_file": stored,
+             "stored_size": size, "type": "document", "source": "file-question-export", "rows": written}
+    with _files_lock(email, pid):
+        files = _load_files(email, pid)
+        if len(files) >= MAX_FILES_PER_PROJECT:
+            os.remove(os.path.join(d, stored))
+            raise ValueError(f"this project is full ({MAX_FILES_PER_PROJECT} files)")
+        files.insert(0, entry)
+        _save_files(email, pid, files)
+    return entry
+
+
 @projects_bp.route("/projects/<pid>/chat", methods=["POST"])
 def chat_with_project(pid: str):
     from flask import Response, stream_with_context
@@ -378,6 +554,11 @@ def chat_with_project(pid: str):
 
     files = _load_files(email, pid)
     d     = _project_dir(email, pid)
+
+    big = _big_table(d, files, user_input)
+    if big:
+        return Response(stream_with_context(_table_answer_stream(email, pid, d, files, big, user_input)),
+                        mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     # Two speed/depth modes. Most questions ("summarize this", "what's in here") want a
     # fast, high-level answer — a small excerpt of every file, one quick pass, is enough

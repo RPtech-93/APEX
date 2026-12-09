@@ -18,8 +18,9 @@ const nextConfig = {
         { source: "/sales/:path*", destination: `${BACKEND}/sales/:path*` },
         { source: "/admin/:path*", destination: `${BACKEND}/admin/:path*` },
         { source: "/sap/:path*", destination: `${BACKEND}/sap/:path*` },
-        // BOS Recon Agent (test) -> Recon API on :8600 (report downloads)
-        { source: "/recon-api/:path*", destination: `${process.env.RECON_API_URL || "http://127.0.0.1:8600"}/:path*` },
+        // BOS Agent report links -> backend (login + agent access check, then Recon API with its key).
+        // ONLY this path: the Recon API is never exposed directly (2026-11-26).
+        { source: "/recon-api/recons/:id/report", destination: `${BACKEND}/agents/recon/reports/:id` },
       ],
       // Only proxy /api/* to the backend if no Next.js API route (including
       // dynamic ones like /api/projects/[id]) already handled the request —

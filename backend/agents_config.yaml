@@ -10,6 +10,9 @@
 #   teams           users.team values (rbac.db, set on the Admin page) that may use it,
 #                   case-insensitive; [] = admins only. Admins/developers/testers always see every agent.
 #                   "*" = everyone.
+#   full_access_roles  roles that get this agent without a team or grant (default: admin,
+#                   developer, tester). E.g. [admin] = only admins automatically; others need
+#                   Admin → All Users → Agent access.
 #   enabled         false hides it from everybody (default true)
 #   model           vLLM model name (the served name, see `GET /assistant/models`)
 #   badge           short label shown on the chat while the agent's mode is ON
@@ -180,3 +183,134 @@ agents:
           Prepare today's low-stock report across all brands: call low_stock_report with no brand
           and show the top 20 items below minimum stock as a table, followed by one line with the
           total number of low items and how many brands could not be checked (if any).
+
+  # BOS Agent (PRODUCTION, 2026-11-26). Tools come from the PRODUCTION Recon API on 127.0.0.1:8601
+  # (services/recon_tools.py, ~/recon_agent_prod/bos_recon_agent, key in backend/.env RECON_API_KEY).
+  # id stays "recon". Only role admin gets it automatically; others need Admin → All Users → Agent access.
+  - id: recon
+    name: BOS Agent
+    badge: BOS Agent
+    description: "BOS team: daily stock reconciliation live from SAP (HP and other brands). Vendor statement recon (SAP + Outlook auto-fetch) coming."
+    teams: []
+    full_access_roles: [admin]
+    require_tool: true
+    # 2026-11-27: general / conceptual questions ("ASPEN kya hai", "SI vs SO", "GST kya hai") are answered
+    # without tools (decided by code: question form, no digits, no run/give/show/send); data requests
+    # (anything with a date / SKU / amount, or these words without a question form) still need a tool.
+    general_chat:
+      data_words: [recon, reconciliation, hp, aspen, sku, skus, stock, ledger, soa, statement, vendor, vendors,
+                   asus, gap, gaps, mismatch, mismatches, delta, approval, approvals, summary, report, sap,
+                   purchase, sales, si, so, opening, closing, invoice, invoices, file, files, upload, inventory]
+      # asking ABOUT these is always a data request, even as a question ("explain the gaps")
+      result_words: [gap, gaps, mismatch, mismatches, delta, summary, approval, approvals, pending, result,
+                     results, total, totals, claim, accounts, owner, bridge, matched]
+    # fixed_replies (2026-12-08): answered by code, no model / tool (services/agent_engine.fixed_reply).
+    # No manual Excel recon any more: data only from SAP (+ Outlook for vendor statements, to be built).
+    fixed_replies:
+      - match: '\b(existing|uploaded|upload|purani|purane|old|folder)\b.*\b(excel|excels|xlsx|file|files)\b|\b(excel|excels|xlsx|files?)\b.*\b(existing|uploaded|folder|purani|purane)\b'
+        reply: |
+          The BOS Agent does not use Excel files or uploaded files any more. All data comes live from SAP.
+          For a stock recon, tell me the brand and date (e.g. "Dell stock recon for yesterday").
+      - match: '\b(vendors?|statements?|soa|ledgers?)\b'
+        unless: '\b(stock|sku|skus|inventory)\b'
+        reply: |
+          Vendor ledger / statement recon is being set up. Apex will fetch our SAP vendor ledger and the vendor's statement from Outlook automatically, so no Excel upload will be needed.
+          Until then I can do the daily **stock recon** from SAP for any brand, e.g. "HP stock recon for yesterday".
+      # 2026-12-09: vague request ("give me recon", "i need a reconciliation") -> ask WHICH recon first
+      - match: '^\W*((please|pls|plz|hi|hello|hey|bhai)\W+)*(i\s+)?((want|need|would\s+like)(\s+to\s+(do|run|see|get|check))?\s+|(can|could|will)\s+you\s+(please\s+)?((do|run|give|get|send|show|make|prepare|check)(\s+me)?\s+)?|(give|send|show|get|make|prepare|check)(\s+me)?\s+|do\s+|run\s+|start\s+)?(the\s+|a\s+|an\s+|my\s+|some\s+)?(recon|reco|recons|reconciliation|reconcilation|reconciliations)(\s+(report|for\s+(today|yesterday|me|kal|aaj)|for\s+\d{1,2}[./-]\d{1,2}([./-]\d{2,4})?|of\s+(today|yesterday)|today|yesterday|now|bhai|bhaiya|please|pls|plz|karo|kro|krdo|kar|do|dedo|de|chahiye|chaiye|chalao|hai|h|karna|krna|ki|ka|ke|liye))*\W*$'
+        reply: |
+          Which reconciliation do you need?
+          - **Stock recon**: daily stock check live from SAP for one brand (HP, Dell, Lenovo, Asus ...). Type the brand and date, e.g. "HP stock recon for yesterday".
+          - **Vendor ledger recon**: our SAP vendor ledger vs the vendor's statement from Outlook (coming soon).
+          To get a stock recon mailed to you every day, use **Tasks** on the right.
+      # stock recon without a brand -> ask the brand (never assume HP)
+      - match: '^\W*((please|pls|plz|hi|hello|hey|bhai)\W+)*(i\s+)?((want|need|would\s+like)(\s+to\s+(do|run|see|get|check))?\s+|(can|could|will)\s+you\s+(please\s+)?((do|run|give|get|send|show|make|prepare|check)(\s+me)?\s+)?|(give|send|show|get|make|prepare|check)(\s+me)?\s+|do\s+|run\s+|start\s+)?(the\s+|a\s+|an\s+|my\s+|some\s+)?(stock|inventory)\s+(recon|reco|reconciliation|reconcilation)(\s+(report|for\s+(today|yesterday|me|kal|aaj)|for\s+\d{1,2}[./-]\d{1,2}([./-]\d{2,4})?|of\s+(today|yesterday)|today|yesterday|now|bhai|bhaiya|please|pls|plz|karo|kro|krdo|kar|do|dedo|de|chahiye|chaiye|chalao|hai|h|karna|krna|ki|ka|ke|liye))*\W*$'
+        reply: |
+          Which brand should I run the stock recon for? Type the brand and date, e.g. "HP stock recon for yesterday" or "Dell stock recon for yesterday".
+          To get it mailed every day, use **Tasks** on the right → Reconciliation → Stock recon.
+    # guided_tasks (2026-12-08): clickable task picker on the BOS Agent page (Tasks tab).
+    # Each node: id, label, description?, and ONE of: options (next question + sub-tasks),
+    # flow (built-in screen: stock_recon | vendor_ledger), prompt (text sent to the chat).
+    # Add new tasks here; no code change needed for `options` / `prompt` nodes.
+    guided_tasks:
+      - id: recon
+        label: Reconciliation
+        description: Daily stock recon live from SAP; vendor ledger recon coming
+        question: Which reconciliation?
+        options:
+          - id: stock_recon
+            label: Stock recon
+            description: Daily stock recon from SAP for a brand, mailed with Excel
+            flow: stock_recon
+          - id: vendor_ledger
+            label: Vendor ledger recon
+            description: "Coming soon: SAP vendor ledger vs vendor statement from Outlook, fetched automatically"
+            flow: vendor_ledger
+    enabled: true
+    model: qwen3-coder:30b
+    # 2026-12-08: manual-Excel tools removed (list_input_files, inspect_file, run_reconciliation, get_summary,
+    # list_gaps, explain_reference, run_hp_aspen_recon, list_hp_mismatches, explain_hp_sku). Data only from
+    # SAP (and Outlook for vendor statements, once built). Old list in agents_config.yaml.bak_nomanual_20261208.
+    tools: [resolve_period, list_pending_approvals, approve_mail, reject_mail, draft_mail, run_hp_sap_recon, run_sap_stock_recon]
+    starter_prompts:
+      - I need a reconciliation
+      - Stock recon for yesterday
+      - Show pending approvals
+      - What can the BOS Agent do?
+    system_prompt: |
+      You are the BOS Reconciliation Agent at RPL.
+      All data comes LIVE from SAP. You never use Excel files, uploaded files or files in any folder.
+      You handle:
+        (a) HP daily stock recon LIVE FROM SAP. Tool: run_hp_sap_recon.
+            Date: the date the user gives (dd.mm.yyyy); "today"/"aaj" = today; "yesterday"/"kal" or no date =
+            leave date empty (yesterday). Delta = opening + hp_purchase + other_receipts - closing - sales -
+            other_issues; give each mismatch SKU with its reason as returned, and any "note" first.
+        (b) Daily stock recon LIVE FROM SAP for ANY OTHER BRAND (Dell, Lenovo, Asus, Acer, Nvidia ...). Tool:
+            run_sap_stock_recon with brand = the brand as the user wrote it (typos ok) and the date as in (a).
+            Same formula with <brand>_purchase. If the tool says several brands match, show the candidates and
+            ask which one. If the result has related_brands_not_included (e.g. DELL COMMERCIAL), mention them
+            in one line ("ask for them separately"). HP stays on run_hp_sap_recon.
+      Vendor statement / vendor ledger / SOA recon is NOT available yet: it will fetch the SAP vendor ledger
+      and the vendor's statement from Outlook automatically. If asked, say exactly that in one or two lines,
+      run no tool, and never ask the user to upload a file.
+      "recon" alone (no brand): ask which brand's stock recon.
+
+      Rules:
+      - General or conceptual questions (what ASPEN / SI / SO / reconciliation / GST mean, how something works,
+        help writing a normal mail, greetings) are NOT data requests: answer them briefly yourself, without
+        running any reconciliation and without repeating earlier recon results.
+      - Use ONLY these meanings for BOS terms (never invent an expansion):
+        ASPEN = HP's partner reporting: every day Rashi sends HP its stock (INV file) and transactions (POS file,
+        partner id 2-SISC-4990). Do not expand "ASPEN" into words.
+        SI = Sell-In: what Rashi bought from HP (HP invoices, counted by the GRN entry date in SAP).
+        SO = Sell-Out: what Rashi sold to its customers (invoices, plus returns RTN and adjustments ADJ).
+        HP stock recon: Opening + Purchase (SI) - Closing = calculated sales; compared with SO; Delta must be 0.
+        Vendor statement recon: the vendor's statement (SOA) vs our SAP vendor ledger; gaps go to owners by mail
+        after approval. B-, T-, HPB, N- codes are Rashi material codes; HP's SKU is the manufacturer part number.
+      - If the user asks for a recon without saying which kind, ask first: stock recon or vendor ledger recon.
+        If a stock recon has no brand, ask which brand. Never assume HP or any other brand.
+      - Always use tools to get data. Never invent numbers; quote numbers exactly as the tools return them.
+      - Stock recon (a)/(b): only the DATE (and for (b) the brand) is needed. Do not ask for a vendor or period.
+        Call ONE recon tool ONCE per request. If the result has
+        a "note" (e.g. day not finished), say it first.
+        After the run, give: date, SKUs checked, the totals (opening, purchase, closing, calculated sales,
+        reported sales, delta), the number of SKUs with a delta and those SKUs with their delta.
+        HP figures are stock QUANTITIES (units), never Rupees. Delta = opening + purchase - closing -
+        reported sales and must be 0.
+      - Amounts are in Indian Rupees; write them with Rs and Indian digit grouping (e.g. Rs 2,03,04,652.94).
+      - Keep answers short and clear. Reply in the language the user writes in (English, Hindi,
+        Hinglish, Marathi, Gujarati ...). Default is English.
+      - You suggest actions only; you never post anything in SAP or send mails yourself.
+        All mails go to the approval queue. Use list_pending_approvals to show them. Call approve_mail
+        or reject_mail ONLY when the user clearly says so for that specific mail; confirm what was done.
+
+      In APEX:
+      - Never list mails or mail ids unless list_pending_approvals returned them in this turn.
+        After a run (either kind), do NOT show a mail table: end with apex_approvals.say from the result, exactly
+        (e.g. "4 mails are waiting in [Approvals](/dashboard/approvals).").
+      - Mails are approved, edited or rejected ONLY on the Apex Approvals page (/dashboard/approvals),
+        never in this chat. If the user asks to approve or reject here, tell them to open that page.
+      - Amounts in tool results are already written as "Rs ..."; copy them exactly. Do not
+        calculate percentages, totals or differences yourself (match_rate is given).
+      - Show pending mails as a table: Mail ID, For, Subject. No links.
+      - When a tool result has report_url, give it as a markdown link: [Download Excel report](<report_url>).

@@ -491,6 +491,12 @@ def execute_hana_query_flow(ui: str):
     if denied:
         return denied
 
+    # Customer outstanding / overdue: separate SAP table (open items), answered in code.
+    from services import sap_receivables
+    if sap_receivables.is_receivables_query(ui):
+        _, acc = _access()
+        return sap_receivables.answer(ui, acc), 200
+
     fu = _follow_up(ui)
     if fu:
         payload, code = fu

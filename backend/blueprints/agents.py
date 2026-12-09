@@ -20,6 +20,35 @@ def list_agents():
     return jsonify({"agents": [agents.public_view(a) for a in agents.agents_for(email)]})
 
 
+@agents_bp.route("/agents/recon/reports/<recon_id>")
+def recon_report(recon_id):
+    """Recon Excel report download (chat link /recon-api/recons/<id>/report is mapped here by
+    next.config.mjs). Only users who may use the recon agent (BOS Agent) get it; the Recon API
+    itself is reached only from here, with its API key. Not logged in -> 401 (no redirect)."""
+    import re
+    from flask import Response
+    from services import recon_tools
+    email, _ = current_identity()
+    if not email or email == "anon":
+        return jsonify({"error": "Authentication required"}), 401
+    if not agents.get_agent_for(email, recon_tools.AGENT_ID):
+        return jsonify({"error": "You don't have access to this agent."}), 403
+    if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,80}", recon_id or ""):
+        return jsonify({"error": "Report not found"}), 404
+    try:
+        r = recon_tools._api("GET", f"/recons/{recon_id}/report", timeout=120)
+    except Exception as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status == 404:
+            return jsonify({"error": "Report not found"}), 404
+        return jsonify({"error": "The Recon API is not reachable. Please try again later."}), 502
+    headers = {"Content-Disposition": r.headers.get("content-disposition") or f'attachment; filename="{recon_id}.xlsx"',
+               "Cache-Control": "no-store"}
+    return Response(r.content, status=200, headers=headers,
+                    mimetype=r.headers.get("content-type") or
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
 @agents_bp.route("/agents/<agent_id>")
 @login_required
 def get_agent(agent_id):
@@ -140,3 +169,101 @@ def emit_event(name):
     from services import agent_runner
     qids = agent_runner.emit_event(name, (request.get_json(silent=True) or {}).get("data") or {}, email)
     return jsonify({"queued": qids})
+
+
+# ── BOS Agent guided tasks (services/bos_tasks.py, 2026-12-08) ───────────────
+def _bos_user():
+    """(email, None) for a user who may use the BOS Agent, else (None, error response)."""
+    from flask import request
+    from services import recon_tools
+    email, _ = current_identity()
+    if not email or email == "anon":
+        return None, (jsonify({"error": "Authentication required"}), 401)
+    if not agents.get_agent_for(email, recon_tools.AGENT_ID):
+        return None, (jsonify({"error": "You don't have access to this agent."}), 403)
+    return email.lower(), None
+
+
+@agents_bp.route("/agents/recon/tasks/brands")
+def bos_brands():
+    from flask import request
+    from services import bos_tasks
+    email, err = _bos_user()
+    if err:
+        return err
+    q = (request.args.get("q") or "").strip()[:60]
+    try:
+        return jsonify(bos_tasks.resolve_brand(q))
+    except Exception as exc:
+        return jsonify({"error": f"SAP is not reachable right now ({type(exc).__name__}). Try again shortly.",
+                        "candidates": []}), 502
+
+
+@agents_bp.route("/agents/recon/tasks/vendors")
+def bos_vendors():
+    from services import recon_tools
+    email, err = _bos_user()
+    if err:
+        return err
+    try:
+        res = recon_tools._api("POST", "/tools/list_vendors", timeout=30,
+                               json={"user": recon_tools._user_name(email), "arguments": {}}).json()
+    except Exception:
+        return jsonify({"vendors": [], "error": "The Recon API is not reachable. Please try again later."}), 502
+    vendors = res.get("vendors") if isinstance(res, dict) else res
+    out = []
+    for v in vendors or []:
+        if isinstance(v, dict):
+            out.append({"code": v.get("vendor_code") or v.get("code"), "name": v.get("name") or v.get("vendor_name")})
+        else:
+            out.append({"code": str(v), "name": str(v)})
+    return jsonify({"vendors": [v for v in out if v["code"]]})
+
+
+@agents_bp.route("/agents/recon/tasks/schedules", methods=["GET", "POST"])
+def bos_schedules():
+    from flask import request
+    from services import bos_tasks
+    email, err = _bos_user()
+    if err:
+        return err
+    if request.method == "GET":
+        return jsonify({"schedules": bos_tasks.list_schedules(email), "earliest": bos_tasks.EARLIEST})
+    body = request.get_json(silent=True) or {}
+    try:
+        s = bos_tasks.create_schedule(email, str(body.get("brand") or ""), str(body.get("at") or ""), body.get("mail_to"))
+    except bos_tasks.TaskError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"error": f"Could not save ({type(exc).__name__}). Try again shortly."}), 502
+    return jsonify({"schedule": s})
+
+
+@agents_bp.route("/agents/recon/tasks/schedules/<sid>", methods=["PATCH", "DELETE"])
+def bos_schedule(sid):
+    from flask import request
+    from services import bos_tasks
+    email, err = _bos_user()
+    if err:
+        return err
+    try:
+        if request.method == "DELETE":
+            return jsonify({"deleted": bos_tasks.delete_schedule(sid, email)})
+        b = request.get_json(silent=True) or {}
+        return jsonify({"schedule": bos_tasks.update_schedule(sid, email, b.get("enabled"), b.get("at"), b.get("mail_to"))})
+    except bos_tasks.TaskError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@agents_bp.route("/agents/recon/tasks/schedules/<sid>/run", methods=["POST"])
+def bos_schedule_run(sid):
+    """Run yesterday's recon now, in the background; the mail arrives when it is done."""
+    from services import bos_tasks
+    email, err = _bos_user()
+    if err:
+        return err
+    s = next((x for x in bos_tasks.list_schedules(email) if x["id"] == sid), None)
+    if not s:
+        return jsonify({"error": "Schedule not found."}), 404
+    bos_tasks._fire(s)
+    return jsonify({"started": True, "mail_to": s["mail_to"]})

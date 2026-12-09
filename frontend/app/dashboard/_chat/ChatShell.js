@@ -417,7 +417,18 @@ export default function ChatShell({ useCaseId, agent = null }) {
     if (useCaseId !== "myfiles") return;
     fetch("/api/filehub/list", { credentials: "include" })
       .then(r => r.json())
-      .then(d => chat.setHubFiles(d.files || []))
+      .then(d => {
+        const list = d.files || [];
+        chat.setHubFiles(list);
+        // ?file=<id> (Parquet Converter "Analyse in Chat") → that file is selected, ready for questions
+        const want = new URLSearchParams(window.location.search).get("file");
+        const f = want && list.find(x => x.id === want);
+        if (f) {
+          if (chat.selectedHubFile?.id !== f.id) chat.regenerateFrom([]);   // fresh chat for the new file
+          chat.setSelectedHubFile(f);
+          window.history.replaceState(null, "", window.location.pathname);
+        }
+      })
       .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [useCaseId]);

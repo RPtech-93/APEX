@@ -14,11 +14,46 @@ from flask import Blueprint, jsonify, request, send_file
 logger = logging.getLogger("apex")
 parquet_bp = Blueprint("parquet", __name__)
 
-MAX_SIZE = 500 * 1024 * 1024   # 500 MB — Excel/JSON and small CSV, parsed in memory with pandas
-MAX_CSV_SIZE = 2 * 1024 * 1024 * 1024   # 2 GB — big CSV/TSV, streamed (services/parquet_stream.py)
-BIG_CSV = 100 * 1024 * 1024    # chunked CSV/TSV above this goes the streaming way
-MAX_CHUNK = 10 * 1024 * 1024   # 10 MB per chunk (frontend sends 8 MB)
-TMP_BASE = "/tmp/apex_parquet"
+_MB, _GB = 1024 * 1024, 1024 * 1024 * 1024
+
+
+def _env_bytes(name: str, default: int) -> int:
+    try:
+        v = int(os.environ.get(name, "") or 0)
+        return v if v > 0 else default
+    except ValueError:
+        return default
+
+
+# Limits come from env (backend/.env) so they can change without a code edit.
+MAX_STREAM_SIZE = _env_bytes("PARQUET_MAX_BYTES", 5 * _GB)        # CSV/TSV/.xlsx/.zip, streamed (parquet_stream)
+MAX_SIZE = _env_bytes("PARQUET_INMEM_MAX_BYTES", 500 * _MB)       # .xls/.json, parsed in memory with pandas
+MAX_ZIP_UNCOMPRESSED = _env_bytes("PARQUET_ZIP_MAX_UNCOMPRESSED", 4 * MAX_STREAM_SIZE)
+CHUNK_SIZE = 8 * _MB           # what the browser sends (told via /parquet/limits)
+MAX_CHUNK = 10 * _MB
+BROWSER_MAX = 10 * _MB         # smaller files are converted in the browser
+TMP_BASE = os.environ.get("PARQUET_TMP_DIR") or "/tmp/apex_parquet"
+STREAM_EXTS = (".csv", ".tsv", ".xlsx", ".xlsm", ".zip")
+
+
+def _ext(filename: str) -> str:
+    return os.path.splitext((filename or "").lower())[1]
+
+
+def _limit_for(filename: str) -> int:
+    return MAX_STREAM_SIZE if _ext(filename) in STREAM_EXTS else MAX_SIZE
+
+
+def _fmt(n: int) -> str:
+    return f"{n / _GB:.1f} GB" if n >= _GB else f"{n / _MB:.0f} MB"
+
+
+def _too_large(filename: str, size: int):
+    limit = _limit_for(filename)
+    msg = f"File too large: {_fmt(size)}. The limit for {_ext(filename) or 'this'} files is {_fmt(limit)}."
+    if limit == MAX_SIZE:
+        msg += f" Save it as .xlsx or CSV (or zip it) to convert files up to {_fmt(MAX_STREAM_SIZE)}."
+    return jsonify({"error": msg}), 413
 
 
 def _tmp_dir(upload_id: str) -> str:
@@ -254,28 +289,36 @@ def _apply_schema(df: pd.DataFrame, schema_override: dict) -> pd.DataFrame:
 
 # ── Routes ────────────────────────────────────────────────────────────────────
 
+@parquet_bp.route("/parquet/limits", methods=["GET"])
+def limits():
+    """Size limits the page shows/enforces before uploading (same numbers the server checks)."""
+    from services import parquet_stream
+    if os.path.isdir(TMP_BASE):
+        parquet_stream.sweep_stale(TMP_BASE)
+    return jsonify({"max_bytes": MAX_STREAM_SIZE, "inmem_max_bytes": MAX_SIZE, "chunk_bytes": CHUNK_SIZE,
+                    "browser_max_bytes": BROWSER_MAX, "stream_exts": list(STREAM_EXTS)})
+
+
 @parquet_bp.route("/parquet/chunk", methods=["POST"])
 def upload_chunk():
-    """Receive one chunk and save it to a temp directory."""
+    """Receive one chunk and save it to a temp directory (resumable: see /parquet/chunks)."""
     upload_id = request.form.get("upload_id", "").strip()
-    chunk_index = int(request.form.get("chunk_index", 0))
-    total_chunks = int(request.form.get("total_chunks", 1))
-    filename = request.form.get("filename", "upload.xlsx")
+    filename = os.path.basename(request.form.get("filename", "upload.xlsx").replace("\\", "/")) or "upload"
+    try:
+        chunk_index = int(request.form.get("chunk_index", 0))
+        total_chunks = int(request.form.get("total_chunks", 1))
+        file_size = int(request.form.get("file_size") or 0)
+    except ValueError:
+        return jsonify({"error": "Invalid chunk numbers"}), 400
 
-    if not upload_id or len(upload_id) > 64:
+    if not upload_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", upload_id):
         return jsonify({"error": "Invalid upload_id"}), 400
     if "chunk" not in request.files:
         return jsonify({"error": "No chunk in request"}), 400
-
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", upload_id):
-        return jsonify({"error": "Invalid upload_id"}), 400
-    try:
-        file_size = int(request.form.get("file_size") or 0)
-    except ValueError:
-        file_size = 0
-    limit = MAX_CSV_SIZE if _is_csv(filename) else MAX_SIZE
-    if file_size > limit:
-        return jsonify({"error": f"File too large (max {limit // (1024 * 1024)} MB for this file type)"}), 413
+    if total_chunks < 1 or not 0 <= chunk_index < total_chunks:
+        return jsonify({"error": "Invalid chunk index"}), 400
+    if file_size > _limit_for(filename):
+        return _too_large(filename, file_size)
 
     chunk_data = request.files["chunk"].read()
     if len(chunk_data) > MAX_CHUNK:
@@ -288,13 +331,46 @@ def upload_chunk():
     if not os.path.exists(meta_path):
         from services import parquet_stream
         parquet_stream.sweep_stale(TMP_BASE)
-        with open(meta_path, "w") as f:
-            json.dump({"filename": filename, "total_chunks": total_chunks, "email": _email()}, f)
+        tmp = meta_path + f".{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump({"filename": filename, "total_chunks": total_chunks, "email": _email(),
+                       "file_size": file_size}, f)
+        os.replace(tmp, meta_path)
+    else:
+        try:
+            with open(meta_path) as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            meta = {}
+        if meta.get("email") and meta["email"] != _email():
+            return jsonify({"error": "Upload not found or expired"}), 404
+        if meta.get("total_chunks") != total_chunks or meta.get("filename") != filename:
+            return jsonify({"error": "This upload belongs to a different file. Please start again."}), 409
+        if os.path.exists(os.path.join(d, "status.json")):
+            return jsonify({"error": "This upload is already being converted."}), 409
 
-    with open(os.path.join(d, f"chunk_{chunk_index:06d}"), "wb") as f:
+    # written under a temp name and renamed, so a half-received chunk never counts as received
+    final = os.path.join(d, f"chunk_{chunk_index:06d}")
+    tmp = final + f".{os.getpid()}.part"
+    with open(tmp, "wb") as f:
         f.write(chunk_data)
+    os.replace(tmp, final)
 
     return jsonify({"ok": True, "chunk_index": chunk_index, "total_chunks": total_chunks})
+
+
+@parquet_bp.route("/parquet/chunks/<upload_id>", methods=["GET"])
+def upload_chunks(upload_id):
+    """Which chunks the server already has — the page skips them when the same file is picked again."""
+    from services import parquet_stream
+    d, meta = _job_dir(upload_id)
+    if d is None:
+        return meta
+    got = parquet_stream.received_chunks(d)
+    return jsonify({"received": sorted(got), "sizes": {str(k): v for k, v in got.items()},
+                    "total_chunks": meta.get("total_chunks"), "filename": meta.get("filename"),
+                    "file_size": meta.get("file_size"),
+                    "started": os.path.exists(os.path.join(d, "status.json"))})
 
 
 def _is_csv(filename: str) -> bool:
@@ -321,25 +397,33 @@ def _job_dir(upload_id: str):
     return d, meta
 
 
-def _start_big_csv(upload_id: str):
-    """Chunked CSV/TSV over BIG_CSV → background streaming job. None = not that case (use pandas)."""
+def _start_job(upload_id: str):
+    """Chunked CSV/TSV/.xlsx/.zip → background streaming job (separator sniffing, broken-row repair,
+    low RAM). None = not that case (.xls/.json use the in-memory pandas path)."""
     d, meta = _job_dir(upload_id)
     if d is None:
         return meta
-    if not _is_csv(meta.get("filename", "")):
+    filename = meta.get("filename", "")
+    if _ext(filename) not in STREAM_EXTS:
         return None
-    total = int(meta["total_chunks"])
-    size = sum(os.path.getsize(os.path.join(d, f"chunk_{i:06d}"))
-               for i in range(total) if os.path.exists(os.path.join(d, f"chunk_{i:06d}")))
-    if size <= BIG_CSV:
-        return None
-    if size > MAX_CSV_SIZE:
-        _cleanup(upload_id)
-        return jsonify({"error": "File too large (max 2048 MB for CSV)"}), 413
     from services import parquet_stream
-    if (parquet_stream.read_status(d) or {}).get("state") in ("running", "done"):
+    st = parquet_stream.read_status(d) or {}
+    if st.get("state") in ("running", "done"):
         return jsonify({"job": upload_id}), 202
-    parquet_stream.start_job(d, total, meta["filename"])
+    total = int(meta["total_chunks"])
+    got = parquet_stream.received_chunks(d)
+    size = sum(got.values())
+    if size > _limit_for(filename):
+        _cleanup(upload_id)
+        return _too_large(filename, size)
+    missing = total - len([i for i in got if i < total])
+    if missing:
+        return jsonify({"error": f"Upload incomplete: {missing} of {total} parts missing. "
+                                 "Select the same file again to finish the upload."}), 400
+    for name in os.listdir(d):                       # a retried job starts clean
+        if name in ("status.json", "cancel"):
+            os.remove(os.path.join(d, name))
+    parquet_stream.start_job(d, total, filename, meta.get("file_size") or None, MAX_ZIP_UNCOMPRESSED)
     return jsonify({"job": upload_id}), 202
 
 
@@ -356,36 +440,91 @@ def big_status(upload_id):
     return jsonify(st)
 
 
+def _outputs(d: str):
+    from services import parquet_stream
+    st = parquet_stream.read_status(d) or {}
+    if st.get("state") != "done":
+        return None
+    outs = st.get("outputs") or ([{"file": "result.parquet", "name": "result.parquet",
+                                   "rows": st.get("rows"), "cols": st.get("cols")}] if st.get("rows") is not None else [])
+    return [o for o in outs if os.path.exists(os.path.join(d, o["file"]))]
+
+
 @parquet_bp.route("/parquet/result/<upload_id>", methods=["GET"])
 def big_result(upload_id):
-    """Download the finished Parquet; the upload folder is removed after it is sent."""
+    """Download one finished Parquet (?file=N, default 0). Files stay until /parquet/cleanup or 6 h."""
+    d, meta = _job_dir(upload_id)
+    if d is None:
+        return meta
+    outs = _outputs(d)
+    try:
+        idx = int(request.args.get("file", 0))
+    except ValueError:
+        idx = -1
+    if not outs or not 0 <= idx < len(outs):
+        return jsonify({"error": "Result not ready or already removed. Please convert the file again."}), 409
+    o = outs[idx]
+    path = os.path.join(d, o["file"])
+    from urllib.parse import quote
+    from flask import Response
+    size = os.path.getsize(path)
+    os.utime(d)                                       # keep it away from the stale sweep a bit longer
+
+    def stream():
+        with open(path, "rb") as fh:
+            while True:
+                buf = fh.read(4 * 1024 * 1024)
+                if not buf:
+                    break
+                yield buf
+
+    return Response(stream(), mimetype="application/octet-stream", headers={
+        "Content-Length": str(size),
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(o['name'])}"})
+
+
+@parquet_bp.route("/parquet/save/<upload_id>", methods=["POST"])
+def save_to_my_files(upload_id):
+    """Copy the finished Parquet file(s) into the user's My Files."""
+    d, meta = _job_dir(upload_id)
+    if d is None:
+        return meta
+    outs = _outputs(d)
+    if not outs:
+        return jsonify({"error": "Result not ready or already removed. Please convert the file again."}), 409
+    which = (request.get_json(silent=True) or {}).get("file", "all")
+    if which != "all":
+        try:
+            outs = [outs[int(which)]]
+        except (ValueError, IndexError, TypeError):
+            return jsonify({"error": "Unknown file"}), 400
+    email = _email()
+    if not email or email == "anon":
+        return jsonify({"error": "Not signed in"}), 401
+    from blueprints.file_hub import register_parquet
+    saved = []
+    try:
+        for o in outs:
+            saved.append(register_parquet(email, os.path.join(d, o["file"]), o["name"], o.get("rows"),
+                                          o.get("cols"), converted_from=meta.get("filename")))
+    except ValueError as e:
+        return jsonify({"error": str(e), "saved": saved}), 400
+    logger.info("[Parquet] %s saved %d file(s) from %s to My Files", email, len(saved), meta.get("filename"))
+    return jsonify({"ok": True, "saved": saved})
+
+
+@parquet_bp.route("/parquet/cleanup/<upload_id>", methods=["POST"])
+def cleanup_job(upload_id):
+    """Cancel a running job / delete an upload and its results (page: Cancel, Convert another)."""
     from services import parquet_stream
     d, meta = _job_dir(upload_id)
     if d is None:
         return meta
-    st = parquet_stream.read_status(d) or {}
-    path = os.path.join(d, "result.parquet")
-    if st.get("state") != "done" or not os.path.exists(path):
-        return jsonify({"error": "Result not ready"}), 409
-    from urllib.parse import quote
-    from flask import Response
-    name = meta["filename"].rsplit(".", 1)[0] + ".parquet"
-    size = os.path.getsize(path)
-
-    def stream():
-        try:
-            with open(path, "rb") as fh:
-                while True:
-                    buf = fh.read(4 * 1024 * 1024)
-                    if not buf:
-                        break
-                    yield buf
-        finally:
-            _cleanup(upload_id)         # sent (or browser gave up) → free the disk
-
-    return Response(stream(), mimetype="application/octet-stream", headers={
-        "Content-Length": str(size),
-        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
+    if (parquet_stream.read_status(d) or {}).get("state") == "running":
+        parquet_stream.request_cancel(d)              # the job stops at its next progress step
+        return jsonify({"ok": True, "cancelling": True})
+    _cleanup(upload_id)
+    return jsonify({"ok": True})
 
 
 @parquet_bp.route("/parquet/preview", methods=["POST"])
@@ -403,7 +542,7 @@ def preview():
         return jsonify({"error": str(e)}), 400
 
     if len(data) > MAX_SIZE:
-        return jsonify({"error": "File too large (max 500 MB)"}), 413
+        return _too_large(filename, len(data))
 
     try:
         sheets = _read_all_sheets(data, filename)
@@ -438,7 +577,7 @@ def convert():
             upload_id = request.form.get("upload_id", "").strip()
             if not upload_id:
                 return jsonify({"error": "No file or upload_id provided"}), 400
-            big = _start_big_csv(upload_id)
+            big = _start_job(upload_id)
             if big is not None:
                 return big
             data, filename = _assemble(upload_id)
@@ -446,7 +585,7 @@ def convert():
         return jsonify({"error": str(e)}), 400
 
     if len(data) > MAX_SIZE:
-        return jsonify({"error": "File too large (max 500 MB)"}), 413
+        return _too_large(filename, len(data))
 
     schema_override = {}
     schema_raw = request.form.get("schema")

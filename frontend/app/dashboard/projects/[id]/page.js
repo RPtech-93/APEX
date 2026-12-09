@@ -3,6 +3,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { useSession } from "next-auth/react";
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { useProjectChat } from "@/app/providers";
 import { useVoiceRecorder } from "@/app/hooks/useVoiceRecorder";
 
@@ -377,6 +378,12 @@ export default function ProjectPage() {
     <>
       <style>{`
         @keyframes p-spin   { to { transform: rotate(360deg); } }
+        .proj-md{max-width:100%;overflow-x:auto}
+        .proj-md table{border-collapse:collapse;font-size:12.5px;display:block;overflow-x:auto;max-width:100%;white-space:nowrap;margin:8px 0}
+        .proj-md th{background:var(--app-border);color:var(--app-text);font-weight:700;padding:6px 10px;text-align:left;border:1px solid var(--app-border)}
+        .proj-md td{padding:5px 10px;border:1px solid var(--app-border);color:var(--app-text)}
+        .proj-md pre{max-width:100%;overflow-x:auto;background:rgba(0,0,0,0.05);padding:8px 10px;border-radius:8px;font-size:12px}
+        .proj-md p{margin:0 0 8px}
         @keyframes p-up     { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:translateY(0); } }
         @keyframes p-bounce { 0%,80%,100%{transform:translateY(0)} 40%{transform:translateY(-8px)} }
         @keyframes p-cursor { 0%,100%{opacity:1} 50%{opacity:0} }
@@ -592,7 +599,7 @@ export default function ProjectPage() {
                       </div>
                     ) : (
                       <div className={msg.streaming ? "p-cursor" : ""} style={{ background: "var(--app-card)", border: `1px solid ${msg.isError ? "#fecaca" : "var(--app-border)"}`, borderRadius: 16, borderBottomLeftRadius: 4, padding: "11px 15px", fontSize: 14, lineHeight: 1.78, color: "var(--app-text)", wordBreak: "break-word", maxWidth: "100%" }}>
-                        <ReactMarkdown>{msg.text}</ReactMarkdown>
+                        <div className="proj-md"><ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.text}</ReactMarkdown></div>
                         {msg.savedFile && (
                           <div style={{ marginTop: 10, display: "inline-flex", alignItems: "center", gap: 6, background: "#f0fdf4", border: "1px solid #bbf7d0", borderRadius: 8, padding: "5px 11px" }}>
                             <span>💾</span>

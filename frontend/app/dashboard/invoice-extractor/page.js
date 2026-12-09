@@ -27,25 +27,6 @@ const TEMPLATES = [
     user_request: "Extract vendor name, invoice number, date, and PO number, plus every line item including line number, model/item number, description, quantity, unit price, amount, and country of origin",
   },
   {
-    id: "purchase_order", label: "Purchase Order", icon: "boxes",
-    doc_fields: [
-      { key: "po_number", label: "PO Number", type: "text" },
-      { key: "po_date", label: "PO Date", type: "date" },
-      { key: "supplier", label: "Supplier", type: "text" },
-      { key: "buyer", label: "Buyer / Company", type: "text" },
-      { key: "total_value", label: "Total Value", type: "currency" },
-    ],
-    row_fields: [
-      { key: "item_code", label: "Item Code", type: "text" },
-      { key: "description", label: "Description", type: "text" },
-      { key: "qty", label: "Qty", type: "number" },
-      { key: "unit_price", label: "Unit Price", type: "currency" },
-      { key: "total", label: "Total", type: "currency" },
-    ],
-    has_rows: true, row_label: "Items",
-    user_request: "Extract all purchase order details and line items",
-  },
-  {
     id: "resume", label: "Resume / CV", icon: "user",
     doc_fields: [
       { key: "full_name", label: "Full Name", type: "text" },
@@ -68,142 +49,84 @@ const TEMPLATES = [
     user_request: "Extract personal details, contact info, LinkedIn/portfolio link, professional summary, key skills, education, total years of experience, and full work experience history",
   },
   {
+    // One row per credit-note PDF (2026-12-07). Every number/date is checked against the PDF's
+    // own text on the server; a value not found there is highlighted yellow for review.
     id: "credit_note", label: "Credit Note", icon: "receipt",
     doc_fields: [
-      { key: "supplier_name", label: "Supplier Name", type: "text" },
-      { key: "supplier_gst_address", label: "Supplier Address with GST", type: "text" },
-      { key: "receiver_place_of_supply", label: "Receiver (Place of Supply)", type: "text" },
-      { key: "receiver_gst_address", label: "Receiver Address with GST", type: "text" },
       { key: "credit_note_no", label: "Credit Note No", type: "text" },
-      { key: "credit_note_date", label: "Credit Note Date", type: "date" },
-      { key: "bill_ref_no", label: "Bill Ref No", type: "text" },
-      { key: "original_invoice_date", label: "Original Invoice Date", type: "date" },
-      { key: "material_description", label: "Material Description", type: "text" },
-      { key: "po_no", label: "PO No", type: "text" },
-      { key: "po_date", label: "PO Date", type: "date" },
-      { key: "so_no", label: "SO No", type: "text" },
-      { key: "total_invoice_amount", label: "Total Invoice Amount", type: "currency" },
+      { key: "original_order_no", label: "Original Order No", type: "text" },
+      { key: "credit_note_date", label: "Credit Note Date", type: "text" },
+      { key: "description", label: "Description", type: "text" },
+      { key: "quantity", label: "Quantity", type: "text" },
+      { key: "subtotal", label: "Subtotal", type: "currency" },
+      { key: "total_value", label: "Total Value", type: "currency" },
+      { key: "preceding_invoice_no", label: "Preceding Invoice No", type: "text" },
     ],
-    row_fields: [
-      { key: "sr_no", label: "Sr No", type: "number" },
-      { key: "material_code", label: "Material Code", type: "text" },
-      { key: "hsn_sac_code", label: "HSN/SAC Code", type: "text" },
-      { key: "qty", label: "Qty", type: "number" },
-      { key: "uom", label: "UOM", type: "text" },
-      { key: "rate_no", label: "Rate / No", type: "currency" },
-      { key: "product_amount", label: "Product Amount", type: "currency" },
-      { key: "freight_pricing", label: "Freight & Pricing", type: "currency" },
-      { key: "taxable_value", label: "Taxable Value", type: "currency" },
-      { key: "cgst_rate", label: "CGST Rate", type: "number" },
-      { key: "cgst_amount", label: "CGST Amount", type: "currency" },
-      { key: "sgst_rate", label: "SGST Rate", type: "number" },
-      { key: "sgst_amount", label: "SGST Amount", type: "currency" },
-      { key: "igst_rate", label: "IGST Rate", type: "number" },
-      { key: "igst_amount", label: "IGST Amount", type: "currency" },
-    ],
-    has_rows: true, row_label: "Transaction Details",
-    user_request: "Extract all document header fields (supplier name and GST address, receiver place of supply and GST address, credit note number, credit note date, bill reference number, original invoice date, material description, PO number, PO date, SO number, total invoice amount) and every transaction detail line item (Sr No, material code, HSN/SAC code, qty, UOM, rate, product amount, freight and pricing, taxable value, CGST rate and amount, SGST rate and amount, IGST rate and amount)",
+    row_fields: [], has_rows: false, row_label: "Rows",
+    user_request: "Extract ONE row from this credit note: Credit Note No, Original Order No, Credit Note Date, Description, Quantity, Subtotal, Total Value, Preceding Invoice No.\n"
+      + "- Copy every number, date and ID EXACTLY as printed (same digits, sign and decimals) -- never round, add up or recompute.\n"
+      + "- Description and Quantity come from the FIRST (main) line item of the credit note table, not from the sub-lines under it (warranty, shipping, etc.).\n"
+      + "- Subtotal and Total Value come from the totals block at the end of the table (the lines labelled 'Subtotal' and 'Total Value').\n"
+      + "- Preceding Invoice No comes from the 'Preceding Invoice No.' table; if there is none, use 'Original Invoice No.'.\n"
+      + "- If a value is not printed in the document, leave it blank. If the file is not a credit note, leave every field blank.",
   },
   {
+    // Same engine + workbook as the Credit Agent (/pdf-extractor/extract-financial ->
+    // services/credit_financials.py + credit_template.py): numbers are read by code and the
+    // Excel is the credit team's current Financial template. Columns below = every template row
+    // (inputs + calculated rows, same formulas as the workbook); amounts in Rs Crore.
     id: "insurance_financial", label: "Insurance Financials", icon: "bank",
     doc_fields: [
       { key: "partner_name", label: "Partner Name", type: "text" },
-      { key: "sap_code", label: "Sap Code", type: "text" },
       { key: "pan_no", label: "PAN NO", type: "text" },
-      { key: "fy_current_label", label: "Current FY (e.g. 24-25)", type: "text" },
-      { key: "fy_previous_label", label: "Previous FY (e.g. 23-24)", type: "text" },
-      { key: "amount_unit", label: "Amount Unit (Rupees / Thousands / Lakhs / Millions / Crores)", type: "text" },
-      { key: "turnover_current", label: "Turnover — Current FY", type: "number" },
-      { key: "turnover_previous", label: "Turnover — Previous FY", type: "number" },
-      { key: "gp_current", label: "Gross Profit — Current FY", type: "number" },
-      { key: "gp_previous", label: "Gross Profit — Previous FY", type: "number" },
-      { key: "interest_cost_current", label: "Interest Cost — Current FY", type: "number" },
-      { key: "interest_cost_previous", label: "Interest Cost — Previous FY", type: "number" },
-      { key: "tax_current", label: "Tax — Current FY", type: "number" },
-      { key: "tax_previous", label: "Tax — Previous FY", type: "number" },
-      { key: "tax_source_label", label: "Tax — exact line label it was taken from", type: "text" },
-      { key: "depreciation_current", label: "Depreciation — Current FY", type: "number" },
-      { key: "depreciation_previous", label: "Depreciation — Previous FY", type: "number" },
-      { key: "pat_current", label: "PAT — Current FY", type: "number" },
-      { key: "pat_previous", label: "PAT — Previous FY", type: "number" },
-      { key: "capital_current", label: "Share Capital — Current FY", type: "number" },
-      { key: "capital_previous", label: "Share Capital — Previous FY", type: "number" },
-      { key: "reserves_current", label: "Reserves & Surplus — Current FY", type: "number" },
-      { key: "reserves_previous", label: "Reserves & Surplus — Previous FY", type: "number" },
-      { key: "secured_loans_current", label: "Secured Loans (Current Liabilities) — Current FY", type: "number" },
-      { key: "secured_loans_previous", label: "Secured Loans (Current Liabilities) — Previous FY", type: "number" },
-      { key: "unsecured_loans_current", label: "Unsecured Loans (Current Liabilities) — Current FY", type: "number" },
-      { key: "unsecured_loans_previous", label: "Unsecured Loans (Current Liabilities) — Previous FY", type: "number" },
-      { key: "sundry_creditors_current", label: "Sundry Creditors — Current FY", type: "number" },
-      { key: "sundry_creditors_previous", label: "Sundry Creditors — Previous FY", type: "number" },
-      { key: "other_current_liabilities_current", label: "Other Current Liabilities — Current FY", type: "number" },
-      { key: "other_current_liabilities_previous", label: "Other Current Liabilities — Previous FY", type: "number" },
-      { key: "non_current_secured_loans_current", label: "Secured Loans (Non-current Liabilities) — Current FY", type: "number" },
-      { key: "non_current_secured_loans_previous", label: "Secured Loans (Non-current Liabilities) — Previous FY", type: "number" },
-      { key: "non_current_unsecured_loans_current", label: "Unsecured Loans (Non-current Liabilities) — Current FY", type: "number" },
-      { key: "non_current_unsecured_loans_previous", label: "Unsecured Loans (Non-current Liabilities) — Previous FY", type: "number" },
-      { key: "other_non_current_liabilities_current", label: "Other Non-current Liabilities — Current FY", type: "number" },
-      { key: "other_non_current_liabilities_previous", label: "Other Non-current Liabilities — Previous FY", type: "number" },
-      { key: "closing_stock_current", label: "Closing Stock — Current FY", type: "number" },
-      { key: "closing_stock_previous", label: "Closing Stock — Previous FY", type: "number" },
-      { key: "sundry_debtors_current", label: "Sundry Debtors — Current FY", type: "number" },
-      { key: "sundry_debtors_previous", label: "Sundry Debtors — Previous FY", type: "number" },
-      { key: "cash_current", label: "Cash & Cash Equivalent — Current FY", type: "number" },
-      { key: "cash_previous", label: "Cash & Cash Equivalent — Previous FY", type: "number" },
-      { key: "current_investments_current", label: "Current Investments — Current FY", type: "number" },
-      { key: "current_investments_previous", label: "Current Investments — Previous FY", type: "number" },
-      { key: "short_term_loans_advances_current", label: "Short Term Loans & Advances — Current FY", type: "number" },
-      { key: "short_term_loans_advances_previous", label: "Short Term Loans & Advances — Previous FY", type: "number" },
-      { key: "deposits_current", label: "Deposits — Current FY", type: "number" },
-      { key: "deposits_previous", label: "Deposits — Previous FY", type: "number" },
-      { key: "other_current_assets_current", label: "Other Current Assets — Current FY", type: "number" },
-      { key: "other_current_assets_previous", label: "Other Current Assets — Previous FY", type: "number" },
-      { key: "fixed_assets_current", label: "Fixed Assets — Current FY", type: "number" },
-      { key: "fixed_assets_previous", label: "Fixed Assets — Previous FY", type: "number" },
-      { key: "long_term_loans_advances_current", label: "Long Term Loans & Advances — Current FY", type: "number" },
-      { key: "long_term_loans_advances_previous", label: "Long Term Loans & Advances — Previous FY", type: "number" },
-      { key: "other_non_current_assets_current", label: "Other Non-current Assets — Current FY", type: "number" },
-      { key: "other_non_current_assets_previous", label: "Other Non-current Assets — Previous FY", type: "number" },
-      { key: "balance_sheet_total_current", label: "Balance Sheet Grand Total (printed) — Current FY", type: "number" },
-      { key: "balance_sheet_total_previous", label: "Balance Sheet Grand Total (printed) — Previous FY", type: "number" },
+      { key: "fy", label: "FY", type: "text" },
+      { key: "Turnover", label: "Turnover (₹ Cr)", type: "number" },
+      { key: "GP", label: "GP (₹ Cr)", type: "number" },
+      { key: "GP%", label: "GP%", type: "number" },
+      { key: "EBITA", label: "EBITA (₹ Cr)", type: "number" },
+      { key: "EBITA%", label: "EBITA%", type: "number" },
+      { key: "Interest Cost", label: "Interest Cost (₹ Cr)", type: "number" },
+      { key: "Tax", label: "Tax (₹ Cr)", type: "number" },
+      { key: "Depreciation", label: "Depreciation (₹ Cr)", type: "number" },
+      { key: "PAT", label: "PAT (₹ Cr)", type: "number" },
+      { key: "PAT%", label: "PAT%", type: "number" },
+      { key: "Share Capital", label: "Share Capital (₹ Cr)", type: "number" },
+      { key: "Reserves & Surplus", label: "Reserves & Surplus (₹ Cr)", type: "number" },
+      { key: "Networth", label: "Networth (₹ Cr)", type: "number" },
+      { key: "Secured loans (Current Liabilities)", label: "Secured loans (Current Liabilities) (₹ Cr)", type: "number" },
+      { key: "Unsecured loans (Current Liabilities)", label: "Unsecured loans (Current Liabilities) (₹ Cr)", type: "number" },
+      { key: "Sundry Creditors", label: "Sundry Creditors (₹ Cr)", type: "number" },
+      { key: "Other current Liabilities", label: "Other current Liabilities (₹ Cr)", type: "number" },
+      { key: "Secured loans (Non current Liabilities)", label: "Secured loans (Non current Liabilities) (₹ Cr)", type: "number" },
+      { key: "Unsecured loans (Non current Liabilities)", label: "Unsecured loans (Non current Liabilities) (₹ Cr)", type: "number" },
+      { key: "Other Non current Liabilities", label: "Other Non current Liabilities (₹ Cr)", type: "number" },
+      { key: "Capital Employed", label: "Capital Employed (₹ Cr)", type: "number" },
+      { key: "Closing Stock", label: "Closing Stock (₹ Cr)", type: "number" },
+      { key: "Sundry Debtors", label: "Sundry Debtors (₹ Cr)", type: "number" },
+      { key: "Cash & cash equivalent", label: "Cash & cash equivalent (₹ Cr)", type: "number" },
+      { key: "Current Investments", label: "Current Investments (₹ Cr)", type: "number" },
+      { key: "Short term Loans and Advance", label: "Short term Loans and Advance (₹ Cr)", type: "number" },
+      { key: "Other current assets", label: "Other current assets (₹ Cr)", type: "number" },
+      { key: "Fixed Assets", label: "Fixed Assets (₹ Cr)", type: "number" },
+      { key: "Long term Loans and Advance", label: "Long term Loans and Advance (₹ Cr)", type: "number" },
+      { key: "other Non current Assets", label: "other Non current Assets (₹ Cr)", type: "number" },
+      { key: "Total Asset", label: "Total Asset (₹ Cr)", type: "number" },
+      { key: "Total Liabilities", label: "Total Liabilities (₹ Cr)", type: "number" },
+      { key: "Difference check", label: "Difference check (₹ Cr)", type: "number" },
+      { key: "Inventory Days", label: "Inventory Days (days)", type: "number" },
+      { key: "Debtors Days", label: "Debtors Days (days)", type: "number" },
+      { key: "Creditors Days", label: "Creditors Days (days)", type: "number" },
+      { key: "Current Ratio", label: "Current Ratio", type: "number" },
+      { key: "Debt Equity Ratio", label: "Debt Equity Ratio", type: "number" },
+      { key: "TOL/TNW", label: "TOL/TNW", type: "number" },
+      { key: "ROCE (on closing)", label: "ROCE (on closing) (%)", type: "number" },
+      { key: "ROE (on closing)", label: "ROE (on closing) (%)", type: "number" },
+      { key: "ROCE Average", label: "ROCE Average (%)", type: "number" },
+      { key: "ROE Average", label: "ROE Average (%)", type: "number" },
+      { key: "checks", label: "Checks", type: "text" },
     ],
     row_fields: [], has_rows: false, row_label: "Rows",
-    user_request: "Extract the customer's financial statement summary for insurance credit-limit analysis, from the Balance Sheet, Profit & Loss / Trading account, Notes/Annexures to Accounts, and the Tax Audit Report (Form 3CD) if present. Financial statements use varying terminology for the same line item — match by MEANING, not just exact wording; if the exact term isn't found, use these standard-format synonyms:\n"
-      + "- Turnover = Revenue from Operations / Total Income / Net Sales / Sales Accounts\n"
-      + "- Gross Profit = 'By Gross Profit' / 'Gross Profit c/d' in the Trading account\n"
-      + "- Interest Cost = Interest Paid / Finance Costs / Interest on Loans\n"
-      + "- Tax = Provision for Tax / Current Tax + Deferred Tax / Income Tax expense shown in the P&L. If the P&L has no tax line (common for proprietorship and partnership firms), leave it blank — do NOT take a tax figure from the Income Tax Return or tax computation pages. In tax_source_label, copy the exact label of the line the tax figure was taken from (e.g. 'Provision for Tax').\n"
-      + "- Depreciation = Depreciation / Depreciation and Amortisation\n"
-      + "- PAT = Profit After Tax / Profit for the year / Net Profit / Nett Profit\n"
-      + "- Capital = Share Capital / Paid-up Capital / Capital Account / Partners' Capital (use the closing balance of the Capital Account)\n"
-      + "- Reserve & Surplus = Reserves and Surplus / Other Equity\n"
-      + "- Borrowings are split into CURRENT and NON-CURRENT. Use the document's own grouping (Current Liabilities / Short-term Borrowings vs Non-current Liabilities / Long-term Borrowings, and the Notes to Accounts for the secured / unsecured split). Put each loan in exactly ONE of the four loan fields — never in two. If the document does not group them: Cash Credit / Overdraft / Working Capital loans and loans repayable on demand are CURRENT; Term Loans, Vehicle Loans and other long-tenure loans are NON-CURRENT.\n"
-      + "- Secured Loans (Current Liabilities) = Short-term Borrowings, secured portion (e.g. Cash Credit, Overdraft, current maturities of secured long-term debt)\n"
-      + "- Unsecured Loans (Current Liabilities) = Short-term Borrowings, unsecured portion / Loans from Directors, Partners, Relatives or Related Parties (unsecured) when not shown as long-term\n"
-      + "- Secured Loans (Non-current Liabilities) = Long-term Borrowings, secured portion (e.g. Term Loans, Vehicle Loans)\n"
-      + "- Unsecured Loans (Non-current Liabilities) = Long-term Borrowings, unsecured portion\n"
-      + "- Other Non-current Liabilities = Long-term Provisions / Deferred Tax Liability / Other Long-term Liabilities (every non-current liability that is not a borrowing)\n"
-      + "- Sundry Creditors = Trade Payables\n"
-      + "- Other Current Liabilities = Provisions / Other Current Liabilities / Duties & Taxes payable (do not double-count Trade Payables)\n"
-      + "- Sundry Debtors = Trade Receivables\n"
-      + "- Closing Stock = Inventories / Stock-in-Trade\n"
-      + "- Cash & Cash Equivalent = the TOTAL of ALL cash-in-hand AND ALL bank balances. If the Balance Sheet prints a total for the Cash & Bank group, copy that total. Never report only the cash-in-hand figure when bank balances are also listed.\n"
-      + "- Current Investments = ONLY actual investments (mutual funds, shares, bonds, fixed deposits shown under Investments). GST / TDS / TCS receivables, advances and deposits are NEVER investments — leave Current Investments blank if no Investments line exists.\n"
-      + "- Short Term Loans & Advances = Short-term Loans and Advances / Loans & Advances shown under Current Assets (advances to suppliers, staff advances, loans given)\n"
-      + "- Deposits = Security Deposits / Deposits (as listed on the Assets side). If the deposits are part of a Long-term or Short-term Loans and Advances group, count them in that group instead and leave Deposits blank — never count them twice.\n"
-      + "- Other Current Assets = the total of every remaining current-asset line not counted above (e.g. GST Receivable, TDS / TCS Receivable, Prepaid Expenses, Other Receivables)\n"
-      + "- Fixed Assets = Property, Plant & Equipment / Net Block / Tangible + Intangible Assets\n"
-      + "- Long Term Loans & Advances = Long-term Loans and Advances (non-current)\n"
-      + "- Other Non-current Assets = Non-current Investments / Deferred Tax Asset / Other Non-current Assets (every non-current asset not counted in Fixed Assets or Long Term Loans & Advances)\n"
-      + "- Balance Sheet Grand Total = the final TOTAL row printed at the bottom of the Balance Sheet (the same figure closes both the Assets and the Liabilities side). Copy it exactly as printed; leave blank if the document has no Balance Sheet.\n\n"
-      + "IDENTITY FIELDS:\n"
-      + "- Partner Name = the name of the CUSTOMER business whose accounts these are (e.g. the firm / company name, plus the proprietor's name for a proprietorship). NEVER use the Chartered Accountant, the CA firm, or the auditor who signs the audit report — e.g. a line like 'CA <name> (PARTNER)' or 'For <name> & Co., Chartered Accountants' is the AUDITOR, not the customer.\n"
-      + "- Sap Code = fill ONLY if the document literally contains the words 'SAP Code'. Otherwise leave it blank. NEVER put a TAN, PAN, GSTIN, CIN, UDIN, FRN, membership number (M.No), or acknowledgement number here.\n"
-      + "- PAN NO = the customer's PAN (10 characters, e.g. ABCDE1234F), not the auditor's.\n"
-      + "- Amount Unit = the unit the document states for its amounts (e.g. '₹ in Lakhs', 'Rs. in thousands'). If no unit is stated, the amounts are in plain rupees — return \"Rupees\".\n\n"
-      + "TWO YEARS: The CURRENT FY is the MORE RECENT period (the later balance sheet date). The PREVIOUS FY is the older comparative-year column or the 'Preceding previous year' column of Form 3CD — do not swap them. A PREVIOUS FY value may ONLY come from a column or line that is explicitly labelled as the previous / comparative year (or an opening balance 'By Balance b/d' for Capital). If the document shows only one year, leave every PREVIOUS FY field blank.\n\n"
-      + "SCANNED (OCR) TEXT WARNING: OCR often glues two neighbouring amounts into one string, e.g. '339,500.8610,161,362.02' is really two amounts '339,500.86' and '10,161,362.02' (each amount ends after exactly 2 decimal digits). Split such strings into their separate amounts and assign each to its own line item for the SAME year — never treat the second glued amount as the previous-year value. OCR can also merge two LABELS into one line (e.g. 'GST RECEIVABLE TDS & TCS' next to two glued amounts) — that is two separate items, and BOTH amounts must be counted.\n\n"
-      + "Copy every amount exactly as printed in the document's own unit — do NOT convert to Crores or Lakhs yourself (the system converts units). If a figure genuinely cannot be found anywhere in the document under any of its synonyms, leave it blank rather than guessing, and never write 0 for a figure that is simply not shown. Do NOT calculate any ratios, percentages or derived figures — only extract the reported numbers exactly as they appear (the only addition allowed is totalling Cash & Bank or Other Current Assets lines when the document prints no total for them).",
+    user_request: "Insurance Financials — filled by the Credit Agent engine (credit team's Financial template).",
   },
   {
     id: "custom", label: "Custom", icon: "sliders",
@@ -363,7 +286,7 @@ function ResultsTable({ rows, displayCols, onDownloadExcel, onDownloadCSV, onDow
                   onMouseEnter={e => e.currentTarget.style.background = "rgba(255,255,255,0.03)"}
                   onMouseLeave={e => e.currentTarget.style.background = "transparent"}>
                   {displayCols.map(c => (
-                    <td key={c.key} style={{ padding: "8px 14px", color: row[c.key] ? "rgba(255,255,255,0.92)" : "rgba(255,255,255,0.3)", whiteSpace: "nowrap", maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis" }}>
+                    <td key={c.key} title={(row._flags || []).includes(c.key) ? "Not found in the PDF text — please check" : undefined} style={{ padding: "8px 14px", color: row[c.key] ? "rgba(255,255,255,0.92)" : "rgba(255,255,255,0.3)", whiteSpace: "nowrap", maxWidth: 240, overflow: "hidden", textOverflow: "ellipsis", ...((row._flags || []).includes(c.key) ? { background: "rgba(250,204,21,0.22)", color: "#fde68a" } : {}) }}>
                       {row[c.key] ?? "—"}
                     </td>
                   ))}

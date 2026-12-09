@@ -87,7 +87,9 @@ def _context_lines(text: str, codes, radius: int = 2) -> str:
 
 
 # ── Document total vs row sum ────────────────────────────────────────────────
-_NUM = r"\d{1,3}(?:[,\s]\d{2,3})*(?:\.\d{1,2})|\d+(?:\.\d{1,2})"
+# Thousands separator = comma only. A space separator glued neighbouring
+# columns ("Total  108  97,750.00" -> 10,897,750) into a false difference warning.
+_NUM = r"\d{1,3}(?:,\d{2,3})*(?:\.\d{1,2})|\d+(?:\.\d{1,2})"
 
 
 def to_float(v):

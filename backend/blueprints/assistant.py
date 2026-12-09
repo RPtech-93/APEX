@@ -2091,6 +2091,56 @@ def _per_file_then_answer(plan, model, ollama_url, session_token, use_case, conv
                                                  conv_store, label, _NUM_PREDICT_FILE, notice=_cut_notice(cut))
 
 
+def _rowwise_excel_stream(raw_files, extracted, columns, model, email, use_case, conv_store, label, user_input):
+    """Generator: one JSON row per uploaded file (in parallel), numbers checked against
+    each file's own text, workbook built by code and saved to the File Hub."""
+    from services import rowwise_extract as rw
+    texts = dict(extracted)
+    names = [n for n, _ in raw_files]
+    t0 = time.monotonic()
+    yield _sse_step(f"Reading {len(names)} files one by one — one row per file...")
+
+    def one(name):
+        text = texts.get(name)
+        if not text:
+            return None
+        return rw.extract_row(name, text, columns, model, user_input, llm_client,
+                              num_ctx=llm_config.LLM_CONTEXT_TOKENS)
+    rows = None
+    for item in _run_parallel_with_progress(names, one, lambda n: n):
+        if isinstance(item, tuple):
+            rows = item[1]
+        else:
+            yield item
+    fname_cols = [c for c in columns if rw._FILENAME_COL.match(c)]
+    out, flags, failed = [], {}, set()
+    for i, (name, row) in enumerate(zip(names, rows or [None] * len(names))):
+        if not row:
+            failed.add(i)
+            row = {c: (name if c in fname_cols else "") for c in columns}
+            row[next((c for c in columns if c not in fname_cols), columns[0])] = "Could not read this file"
+        else:
+            bad = rw.check_row(row, texts.get(name, ""))
+            if bad:
+                flags[i] = bad
+        out.append(row)
+    logger.info("[rowwise] %d files -> %d rows in %.1fs, flagged=%d, failed=%d",
+                len(names), len(out), time.monotonic() - t0, len(flags), len(failed))
+    yield _sse_step("Creating your file…")
+    file_name = "Extracted_Data.xlsx"
+    if any("credit" in c.lower() for c in columns):
+        file_name = "Credit_Notes_Data.xlsx"
+    content = rw.build_workbook(columns, out, flags, failed)
+    entry, problem = _save_bytes_to_hub(email, file_name, ".xlsx", content)
+    answer = rw.summary_markdown(columns, out, flags, failed, file_name, bool(entry), len(names))
+    if problem:
+        answer += f"\n\n⚠ The Excel was built, but {problem}"
+    if conv_store:
+        conv_store.add_turn(email, label, answer, use_case=use_case)
+    yield f"data: {json.dumps({'t': answer})}\n\n"
+    yield f"data: {json.dumps({'done': True, 'clean': answer, 'next_actions': [], 'saved_file': entry})}\n\n"
+
+
 def _wants_credit_template(user_input: str, use_case: str) -> bool:
     """General/document chat asked to fill the credit Financial template -> point to the Credit Agent.
     Only while the Credit Agent is switched on (agents_config.yaml enabled: true) - when it is off,
@@ -2216,6 +2266,21 @@ def stream_file():
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
+    # Recon Agent: Excel / HP ASPEN .dat / .txt attachments go to the Recon API's input/ folder
+    # (with the user's name), then the agent runs.
+    recon_xlsx = [(n, d) for n, d in raw_files if n.lower().endswith((".xlsx", ".xls", ".dat", ".txt"))]
+    if agents.agent_id_of(use_case) == "recon" and raw_files:
+        # 2026-12-08: no manual Excel recon any more - data comes only from SAP (and Outlook later).
+        # Uploaded files are NOT sent to the Recon API.
+        msg = ("The BOS Agent does not use uploaded Excel files. Stock recon is fetched live from SAP; "
+               "vendor statement recon will fetch the SAP ledger and the vendor statement (Outlook) "
+               "automatically. Ask e.g. \"HP stock recon for yesterday\".")
+        def _no_upload():
+            yield f"data: {json.dumps({'t': msg})}\n\n"
+            yield f"data: {json.dumps({'done': True, 'clean': msg, 'next_actions': [], 'saved_file': None})}\n\n"
+        return Response(stream_with_context(_no_upload()), mimetype="text/event-stream",
+                        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
     # Warehouse Agent: uploaded PDFs go to the document check (services/warehouse_doccheck*.py), then the agent runs.
     if agents.agent_id_of(use_case) == "warehouse" and raw_files:
         wh_agent = agents.get_agent("warehouse")
@@ -2274,6 +2339,17 @@ def stream_file():
                     conv_store.set_last_file(session_token, filenames, plan["followup_text"], use_case=use_case)
                 label = f"[Files: {filenames}] {user_input}"
                 from services import gen_queue
+                # Many files + "Excel with these columns": one JSON row per file, workbook built
+                # by code (services/rowwise_extract.py). Only when no file needed page chunks;
+                # every other many-file request keeps the summarize-then-answer path below.
+                from services import rowwise_extract
+                rw_cols = rowwise_extract.wanted_columns(user_input) if len(raw_files) > 1 else None
+                if rw_cols and not any(it.get("part") for it in plan["items"]):
+                    yield from gen_queue.queued(
+                        _rowwise_excel_stream(raw_files, extracted, rw_cols, model, session_token, use_case,
+                                              conv_store, label, user_input),
+                        session_token, _sse_step)
+                    return
                 yield from gen_queue.queued(
                     _per_file_then_answer(plan, model, ollama_url, session_token, use_case, conv_store, label, user_input,
                                           history, [name for name, _ in raw_files]),
@@ -2760,6 +2836,24 @@ def _agent_engine_stream(agent, user_message, email, use_case, conv_store, histo
         conv_store.add_turn(email, user_message, answer, use_case=use_case)
     yield f"data: {json.dumps({'t': answer})}\n\n"
     yield f"data: {json.dumps({'done': True, 'clean': answer, 'next_actions': [], 'saved_file': None, 'run_id': final and final['run_id']})}\n\n"
+
+
+def _recon_upload_stream(agent, raw_files, user_input, email, use_case, conv_store, history):
+    """Recon Agent: forward the chat's Excel files to the Recon API, then run the agent."""
+    from services import recon_tools
+    yield _sse_step(f"Uploading {', '.join(n for n, _ in raw_files)} to the Recon Agent...")
+    try:
+        saved = recon_tools.upload(raw_files, email)
+    except Exception as exc:
+        logger.error("[Assistant] recon upload failed for %s: %s", email, exc)
+        msg = "Could not upload the files to the Recon Agent. Please try again later."
+        yield f"data: {json.dumps({'t': msg})}\n\n"
+        yield f"data: {json.dumps({'done': True, 'clean': msg, 'next_actions': [], 'saved_file': None})}\n\n"
+        return
+    if user_input == "Summarize this document and describe what it contains.":   # no text typed
+        user_input = "I have uploaded these files."
+    message = f"{user_input}\n\n(Files uploaded to the recon input folder: {', '.join(saved)})"
+    yield from _agent_engine_stream(agent, message, email, use_case, conv_store, history)
 
 
 @assistant_bp.route("/assistant/stream", methods=["POST"])

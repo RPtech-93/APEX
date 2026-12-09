@@ -41,6 +41,14 @@ function HomePageInner() {
   const taglines = ["Where Rashi meets AI", "RP Tech's Edge, powered by AI"];
   const [taglineIdx, setTaglineIdx] = useState(0);
   const [taglineFade, setTaglineFade] = useState(true);
+  const [hoverFeat, setHoverFeat] = useState(null);   // feature pill under the mouse -> "sign in first" bubble
+  const [loginToast, setLoginToast] = useState(null); // clicked feature -> short toast with a Sign In button
+
+  useEffect(() => {
+    if (!loginToast) return;
+    const t = setTimeout(() => setLoginToast(null), 3500);
+    return () => clearTimeout(t);
+  }, [loginToast]);
 
   useEffect(() => { if (status === "authenticated") router.push("/dashboard/universe"); }, [status]);
 
@@ -117,6 +125,10 @@ function HomePageInner() {
         .bp:hover{box-shadow:0 6px 28px rgba(16,185,129,.55);transform:translateY(-1px)} .bp:disabled{opacity:0.6;cursor:not-allowed;transform:none}
 
         .font-serif-em { font-family: 'Source Serif 4', serif; }
+        @keyframes tipIn { from{opacity:0;transform:translate(-50%,-4px)} to{opacity:1;transform:translate(-50%,0)} }
+        .login-tip{animation:tipIn .18s ease both}
+        @keyframes toastIn { from{opacity:0;transform:translate(-50%,16px)} to{opacity:1;transform:translate(-50%,0)} }
+        .login-toast{animation:toastIn .3s ease both}
 
         .liquid-glass {
           background: rgba(255,255,255,0.01);
@@ -211,8 +223,18 @@ function HomePageInner() {
 
                   <div className="fu3 flex flex-wrap justify-center gap-2.5">
                     {features.map(f => (
-                      <span key={f.title} className="liquid-glass inline-flex items-center gap-1.5 rounded-full px-[18px] py-[9px] text-[12px] text-white/85">
-                        <span>{f.icon}</span>{f.title}
+                      <span key={f.title} className="relative inline-flex"
+                        onMouseEnter={() => setHoverFeat(f.title)} onMouseLeave={() => setHoverFeat(null)}>
+                        <button type="button"
+                          onClick={() => setLoginToast({ id: Date.now(), title: f.title })}
+                          className="liquid-glass inline-flex cursor-pointer items-center gap-1.5 rounded-full px-[18px] py-[9px] text-[12px] text-white/85 transition-transform hover:scale-105">
+                          <span>{f.icon}</span>{f.title}
+                        </button>
+                        {hoverFeat === f.title && (
+                          <span role="tooltip" className="login-tip pointer-events-none absolute top-full left-1/2 z-10 mt-2 whitespace-nowrap rounded-lg border border-white/15 bg-black/80 px-3 py-1.5 text-[11px] text-white/90 shadow-lg">
+                            🔒 Please sign in first
+                          </span>
+                        )}
                       </span>
                     ))}
                   </div>
@@ -242,6 +264,17 @@ function HomePageInner() {
                 </div>
               </div>
             </div>
+          </div>
+        )}
+
+        {/* "Sign in first" toast when a feature pill is clicked */}
+        {loginToast && !panel && (
+          <div key={loginToast.id} role="status" className="login-toast fixed bottom-6 left-1/2 z-30 flex items-center gap-3 rounded-xl border border-white/15 bg-black/85 px-4 py-3 text-[13px] text-white shadow-2xl backdrop-blur">
+            <span>🔒 Please sign in first to use <b className="font-semibold">{loginToast.title}</b>.</span>
+            <button type="button" onClick={() => { setLoginToast(null); openPanel("signin"); }}
+              className="cursor-pointer rounded-full bg-emerald-600 px-3 py-1 text-[12px] font-medium text-white hover:bg-emerald-500">
+              Sign In
+            </button>
           </div>
         )}
 

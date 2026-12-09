@@ -1,5 +1,6 @@
 "use client";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import PageWrapper from "@/components/PageWrapper";
 import { useParquetConverter, VIEW_PAGE_SIZE } from "./context";
 
@@ -12,7 +13,49 @@ function formatSize(bytes) {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + " " + s[i];
 }
 
+function fmtLimit(n) {
+  return n >= 1073741824 ? `${+(n / 1073741824).toFixed(1)} GB` : `${Math.round(n / 1048576)} MB`;
+}
+
 // ─── micro-components ─────────────────────────────────────────────────────────
+
+function Elapsed({ since }) {
+  const [now, setNow] = useState(since || 0);
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
+  if (!since) return null;
+  const s = Math.max(0, Math.floor((now - since) / 1000));
+  return <span style={{ fontVariantNumeric: "tabular-nums" }}>{Math.floor(s / 60)}:{String(s % 60).padStart(2, "0")}</span>;
+}
+
+// Saves the Parquet in My Files (once) and opens My Files chat with it selected.
+function AnalyseButton({ state, onClick, small }) {
+  const busy = state === "saving";
+  const failed = state && state !== "saving" && state !== "saved";
+  return (
+    <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4 }}>
+      <button onClick={onClick} disabled={busy} title="Save to My Files and ask questions about this data"
+        style={{ display: "flex", alignItems: "center", gap: 8, padding: small ? "6px 14px" : "0.85rem 2rem", background: "#7c3aed", color: "#fff", border: "none", borderRadius: small ? 8 : 12, fontSize: small ? 12 : 14, fontWeight: 700, cursor: busy ? "wait" : "pointer", opacity: busy ? 0.7 : 1 }}>
+        <svg width={small ? 12 : 16} height={small ? 12 : 16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        {busy ? "Opening…" : small ? "Analyse" : "Analyse in Chat"}
+      </button>
+      {failed && <span style={{ fontSize: 11, color: "#dc2626", maxWidth: 260, textAlign: "center" }}>{state}</span>}
+    </div>
+  );
+}
+
+function SaveButton({ state, onClick, label = "Save to My Files", small }) {
+  const saving = state === "saving", saved = state === "saved";
+  const failed = state && !saving && !saved;
+  return (
+    <span style={{ display: "inline-flex", flexDirection: "column", alignItems: "center", gap: 4 }}>
+      <button onClick={onClick} disabled={saving || saved}
+        style={{ display: "flex", alignItems: "center", gap: 8, padding: small ? "6px 14px" : "0.85rem 2rem", background: saved ? "#dcfce7" : "#0369a1", color: saved ? "#16a34a" : "#fff", border: "none", borderRadius: small ? 8 : 12, fontSize: small ? 12 : 14, fontWeight: 700, cursor: saving || saved ? "default" : "pointer", opacity: saving ? 0.7 : 1 }}>
+        {saved ? "✓ Saved in My Files" : saving ? "Saving…" : label}
+      </button>
+      {failed && <span style={{ fontSize: 11.5, color: "#dc2626", maxWidth: 260 }}>{state}</span>}
+    </span>
+  );
+}
 
 function Spinner({ size = 28, color = "var(--app-purple)" }) {
   return (
@@ -56,7 +99,9 @@ export default function ParquetConverterPage() {
     pasteText, setPasteText, search, setSearch,
     loadingFileName, loadElapsed,
     uploadProgress, uploadedBytes, totalUploadBytes, abortRef,
-    forgeProgress, forgeStep, forgeDuration,
+    forgeProgress, forgeStep, forgeDuration, forgeStartedAt,
+    error, setError, limits, resumeNote,
+    jobOutputs, jobInfo, saveState, saveToMyFiles, analyseInChat, cancelServerJob,
     data, schema, currentFile, result, multiSheets,
     history, showHistory, setShowHistory,
     viewCols, viewRows, viewTotal, viewPage, viewSort, setViewSort, viewSearch, setViewSearch, viewLoading,
@@ -68,6 +113,13 @@ export default function ParquetConverterPage() {
     openValidation, downloadResult, resetAll, handleClearHistory,
     filteredRows, reduction, viewTotalPages,
   } = useParquetConverter();
+  const router = useRouter();
+  async function analyse(which) {
+    try {
+      const id = await analyseInChat(which);
+      if (id) router.push(`/dashboard/files-chat?file=${encodeURIComponent(id)}`);
+    } catch { /* message shown under the button */ }
+  }
 
   useEffect(() => { ensureEngine(); }, [ensureEngine]);
 
@@ -90,7 +142,7 @@ export default function ParquetConverterPage() {
           <div>
             <h1 style={{ fontSize: 24, fontWeight: 700, color: "var(--app-text)", margin: 0 }}>Parquet Converter</h1>
             <p style={{ fontSize: 13, color: "var(--app-text-muted)", margin: "4px 0 0", lineHeight: 1.5 }}>
-              Convert CSV · Excel · JSON · TSV to Parquet · files under 10 MB run in-browser, larger files are processed on the server
+              Convert CSV · Excel · JSON · TSV · ZIP to Parquet · converted on the server with exact types (codes keep leading zeros, dates stay dates, every sheet)
             </p>
           </div>
           {(stage === "editor" || stage === "forging") && (
@@ -126,6 +178,14 @@ export default function ParquetConverterPage() {
           </div>
         )}
 
+        {error && (
+          <div role="alert" style={{ display: "flex", alignItems: "flex-start", gap: 12, background: "#fef2f2", border: "1px solid #fecaca", borderRadius: 10, padding: "12px 16px", color: "#b91c1c", marginBottom: 16, fontSize: 13, lineHeight: 1.5 }}>
+            <span style={{ fontWeight: 800 }}>!</span>
+            <span style={{ flex: 1 }}>{error}</span>
+            <button onClick={() => setError(null)} aria-label="Dismiss" style={{ background: "none", border: "none", color: "#b91c1c", cursor: "pointer", fontSize: 15, lineHeight: 1 }}>✕</button>
+          </div>
+        )}
+
         {/* ── Upload ─────────────────────────────────────────────────── */}
         {stage === "upload" && (
           <div className="pq-card">
@@ -135,13 +195,14 @@ export default function ParquetConverterPage() {
               onDrop={handleDrop}
               style={{ textAlign: "center", padding: "4rem 2rem", background: dragover ? "var(--app-purple-light)" : "var(--app-card)", border: `2px dashed ${dragover ? "var(--app-purple)" : "var(--app-border)"}`, borderRadius: 20, transition: "all 0.2s" }}
             >
-              <input ref={fileInputRef} type="file" accept=".csv,.json,.xlsx,.xls,.tsv,.xml" style={{ display: "none" }} onChange={handleFileInputChange} />
+              <input ref={fileInputRef} type="file" accept=".csv,.json,.xlsx,.xlsm,.xls,.tsv,.zip" style={{ display: "none" }} onChange={handleFileInputChange} />
               <div style={{ width: 80, height: 80, background: "var(--app-purple-light)", borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 1.5rem", color: "var(--app-purple)" }}>
                 <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12" /></svg>
               </div>
               <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 8, color: "var(--app-text)" }}>Drop your file here</h2>
               <p style={{ color: "var(--app-text-muted)", fontSize: 13.5, maxWidth: 480, margin: "0 auto 1.5rem", lineHeight: 1.6 }}>
-                CSV · Excel · JSON · TSV · Files under 10 MB run in your browser · Larger files converted on the server
+                CSV · Excel · JSON · TSV · ZIP · Files under 10 MB run in your browser · Larger files are converted on the server
+                (CSV, TSV, .xlsx and .zip up to {fmtLimit(limits.max_bytes)}; .xls and JSON up to {fmtLimit(limits.inmem_max_bytes)})
               </p>
               <div style={{ display: "flex", justifyContent: "center", gap: 10, flexWrap: "wrap" }}>
                 <button onClick={() => fileInputRef.current?.click()} style={{ padding: "0.65rem 1.5rem", background: "var(--app-purple)", color: "#fff", border: "none", borderRadius: 10, fontSize: 13.5, fontWeight: 600, cursor: "pointer" }}>Browse Files</button>
@@ -238,7 +299,8 @@ export default function ParquetConverterPage() {
             <div style={{ marginBottom: 20 }}><Spinner size={44} /></div>
             <h2 style={{ fontSize: 18, fontWeight: 700, color: "var(--app-text)", margin: "0 0 6px" }}>Uploading to server…</h2>
             <p style={{ fontSize: 13, color: "var(--app-text-muted)", margin: "0 0 4px" }}>{currentFile.originalName}</p>
-            <p style={{ fontSize: 12, color: "var(--app-text-muted)", margin: "0 0 24px" }}>{formatSize(uploadedBytes)} of {formatSize(totalUploadBytes)}</p>
+            <p style={{ fontSize: 12, color: "var(--app-text-muted)", margin: resumeNote ? "0 0 6px" : "0 0 24px" }}>{formatSize(uploadedBytes)} of {formatSize(totalUploadBytes)}</p>
+            {resumeNote && <p style={{ fontSize: 12, color: "#0369a1", fontWeight: 600, margin: "0 0 24px" }}>{resumeNote}</p>}
             <div style={{ width: "min(340px, 100%)", marginBottom: 8 }}>
               <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
                 <span style={{ fontSize: 11, fontWeight: 700, color: "var(--app-text-muted)", textTransform: "uppercase", letterSpacing: "0.07em" }}>Upload</span>
@@ -257,14 +319,20 @@ export default function ParquetConverterPage() {
           <div className="pq-card" style={{ display: "flex", flexDirection: "column", alignItems: "center", padding: "5rem 2rem", background: "var(--app-card)", borderRadius: 20, border: "1px solid var(--app-border)" }}>
             <div style={{ marginBottom: 20 }}><Spinner size={44} color="#0369a1" /></div>
             <h2 style={{ fontSize: 18, fontWeight: 700, color: "var(--app-text)", margin: "0 0 8px" }}>Converting on server…</h2>
-            <p style={{ fontSize: 13, color: "var(--app-text-muted)", margin: "0 0 20px", textAlign: "center", maxWidth: 320, lineHeight: 1.6 }}>
-              {forgeStep ? `${forgeStep}… ${forgeProgress}%` : "Reading the file and writing Parquet. Files over 1 GB can take a few minutes."}
+            <p style={{ fontSize: 13, color: "var(--app-text-muted)", margin: "0 0 20px", textAlign: "center", maxWidth: 420, lineHeight: 1.6 }}>
+              {forgeStep || "Starting…"} · <Elapsed since={forgeStartedAt} /> elapsed
+              <br /><span style={{ fontSize: 12 }}>You can leave this page open; a 1 GB file takes about 1–2 minutes.</span>
             </p>
-            <div style={{ width: "min(300px, 100%)", height: 6, background: "var(--app-border)", borderRadius: 99, overflow: "hidden" }}>
-              {forgeStep
-                ? <div style={{ height: "100%", width: `${forgeProgress}%`, borderRadius: 99, background: "linear-gradient(90deg, #0369a1, #38bdf8)", transition: "width 0.4s ease" }} />
-                : <div style={{ height: "100%", width: "40%", borderRadius: 99, background: "linear-gradient(90deg, #0369a1, #38bdf8)", animation: "indeterminate 1.6s ease-in-out infinite" }} />}
+            <div style={{ width: "min(340px, 100%)" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
+                <span style={{ fontSize: 11, fontWeight: 700, color: "var(--app-text-muted)", textTransform: "uppercase", letterSpacing: "0.07em" }}>Conversion</span>
+                <span style={{ fontSize: 13, fontWeight: 800, color: "#0369a1", fontVariantNumeric: "tabular-nums" }}>{forgeProgress}%</span>
+              </div>
+              <div style={{ width: "100%", height: 8, background: "var(--app-border)", borderRadius: 99, overflow: "hidden" }}>
+                <div style={{ height: "100%", width: `${Math.max(forgeProgress, 2)}%`, borderRadius: 99, background: "linear-gradient(90deg, #0369a1, #38bdf8)", transition: "width 0.4s ease" }} />
+              </div>
             </div>
+            <button onClick={cancelServerJob} style={{ marginTop: 20, padding: "0.5rem 1.4rem", background: "var(--app-hover)", border: "1px solid var(--app-border)", borderRadius: 8, fontSize: 12.5, fontWeight: 600, color: "var(--app-text-muted)", cursor: "pointer" }}>Cancel</button>
           </div>
         )}
 
@@ -358,9 +426,45 @@ export default function ParquetConverterPage() {
             <p style={{ color: "var(--app-text-muted)", fontSize: 13.5, maxWidth: 480, margin: "0 auto 20px", lineHeight: 1.6 }}>
               {result.isMultiSheet
                 ? "Each sheet downloaded as a separate .parquet file automatically."
-                : result.serverMode ? "Converted on the server using pandas + pyarrow." : "Forged in-browser with DuckDB-WASM."}
+                : result.serverMode ? (jobOutputs ? "Converted on the server (streamed, low memory)." : "Converted on the server using pandas + pyarrow.") : "Forged in-browser with DuckDB-WASM."}
               {forgeDuration && <span style={{ marginLeft: 6, color: "var(--app-purple)", fontWeight: 600 }}>{forgeDuration < 1000 ? `${forgeDuration}ms` : `${(forgeDuration/1000).toFixed(1)}s`}</span>}
             </p>
+
+            {/* Server job: what was converted / repaired */}
+            {jobInfo && (
+              <div style={{ maxWidth: 560, margin: "0 auto 20px", fontSize: 12.5, color: "var(--app-text-muted)", lineHeight: 1.6 }}>
+                <b style={{ color: "var(--app-text)" }}>{(jobInfo.rows || 0).toLocaleString("en-IN")}</b> rows
+                {jobOutputs?.length === 1 && <> · <b style={{ color: "var(--app-text)" }}>{jobInfo.cols}</b> columns</>}
+                {jobOutputs?.length > 1 && <> in <b style={{ color: "var(--app-text)" }}>{jobOutputs.length}</b> files</>}
+                {(jobInfo.padded > 0 || jobInfo.joined > 0) && (
+                  <div style={{ marginTop: 6, color: "#92400e" }}>
+                    Repaired {(jobInfo.padded + jobInfo.joined).toLocaleString("en-IN")} broken rows
+                    {jobInfo.joined > 0 && ` (${jobInfo.joined.toLocaleString("en-IN")} had the separator inside a value${Object.keys(jobInfo.joined_cols).length ? ", mostly in " + Object.keys(jobInfo.joined_cols).slice(0, 3).join(", ") : ""})`}
+                    {jobInfo.padded > 0 && ` · ${jobInfo.padded.toLocaleString("en-IN")} short rows padded with blanks`}. No values were dropped.
+                  </div>
+                )}
+                {jobInfo.skipped?.length > 0 && (
+                  <div style={{ marginTop: 6 }}>Skipped inside the ZIP (not CSV/TSV/.xlsx): {jobInfo.skipped.slice(0, 6).join(", ")}{jobInfo.skipped.length > 6 ? ` +${jobInfo.skipped.length - 6} more` : ""}</div>
+                )}
+              </div>
+            )}
+
+            {/* Server job with several outputs (ZIP / multi-sheet .xlsx) */}
+            {result.isJobMulti && jobOutputs?.length > 1 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 620, margin: "0 auto 28px", textAlign: "left" }}>
+                {jobOutputs.map((o, i) => (
+                  <div key={i} style={{ display: "flex", alignItems: "center", gap: 12, padding: "14px 18px", background: "var(--app-card)", border: "1px solid var(--app-border)", borderRadius: 12, borderLeft: "3px solid #0369a1", flexWrap: "wrap" }}>
+                    <div style={{ flex: "1 1 220px", minWidth: 0 }}>
+                      <div style={{ fontWeight: 700, fontSize: 13.5, color: "var(--app-text)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{o.name}</div>
+                      <div style={{ fontSize: 11.5, color: "var(--app-text-muted)", marginTop: 2 }}>{(o.rows || 0).toLocaleString("en-IN")} rows · {o.cols} cols · {formatSize(o.size)}{o.source ? ` · from ${o.source}` : ""}</div>
+                    </div>
+                    <a href={o.url} download={o.name} style={{ flexShrink: 0, padding: "6px 14px", background: "var(--app-purple)", color: "#fff", borderRadius: 8, fontSize: 12, fontWeight: 600, textDecoration: "none" }}>↓ Download</a>
+                    <SaveButton small state={saveState[i]} onClick={() => saveToMyFiles(i)} label="Save" />
+                    <AnalyseButton small state={saveState["an_" + i]} onClick={() => analyse(i)} />
+                  </div>
+                ))}
+              </div>
+            )}
 
             {/* Multi-sheet: per-sheet cards */}
             {result.isMultiSheet && multiSheets?.length > 0 && (
@@ -375,13 +479,14 @@ export default function ParquetConverterPage() {
                       style={{ flexShrink: 0, padding: "6px 14px", background: "var(--app-purple)", color: "#fff", border: "none", borderRadius: 8, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
                       ↓ Download
                     </button>
+                    <AnalyseButton small state={saveState["an_sheet" + i]} onClick={() => analyse("sheet" + i)} />
                   </div>
                 ))}
               </div>
             )}
 
             {/* Single sheet stats */}
-            {!result.isMultiSheet && (
+            {!result.isMultiSheet && !result.isJobMulti && (
               <div style={{ display: "flex", gap: 12, justifyContent: "center", flexWrap: "wrap", marginBottom: 32 }}>
                 <Stat label="Original Size" value={formatSize(result.beforeSize)} sub={currentFile.originalName} />
                 <Stat label="Parquet Size" value={formatSize(result.afterSize)} sub={`${reduction > 0 ? reduction : 0}% smaller`} color="#10b981" />
@@ -392,25 +497,31 @@ export default function ParquetConverterPage() {
             )}
 
             <div style={{ display: "flex", gap: 12, justifyContent: "center", flexWrap: "wrap" }}>
-              {!result.isMultiSheet && (
+              {!result.isMultiSheet && !result.isJobMulti && (
                 <button onClick={downloadResult} style={{ display: "flex", alignItems: "center", gap: 8, padding: "0.85rem 2rem", background: "var(--app-purple)", color: "#fff", border: "none", borderRadius: 12, fontSize: 14, fontWeight: 700, cursor: "pointer" }}>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" /></svg>
                   Download {currentFile.name}
                 </button>
               )}
-              {!result.isMultiSheet && (
+              {!result.isMultiSheet && !result.isJobMulti && (result.url || jobOutputs?.length === 1) && (
+                <AnalyseButton state={saveState[jobOutputs?.length === 1 ? "an_0" : "an_blob"]} onClick={() => analyse()} />
+              )}
+              {!result.isMultiSheet && result.url && (
                 <button onClick={openViewer} disabled={!dbReady}
                   style={{ display: "flex", alignItems: "center", gap: 8, padding: "0.85rem 2rem", background: dbReady ? "#0f172a" : "var(--app-hover)", color: dbReady ? "#fff" : "var(--app-text-muted)", border: "none", borderRadius: 12, fontSize: 14, fontWeight: 700, cursor: dbReady ? "pointer" : "not-allowed", opacity: dbReady ? 1 : 0.6 }}>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
                   {dbReady ? "Open in Viewer" : "Engine loading…"}
                 </button>
               )}
-              {!result.isMultiSheet && (
+              {!result.isMultiSheet && result.url && (
                 <button onClick={openValidation} disabled={!dbReady}
                   style={{ display: "flex", alignItems: "center", gap: 8, padding: "0.85rem 2rem", background: dbReady ? "#065f46" : "var(--app-hover)", color: dbReady ? "#fff" : "var(--app-text-muted)", border: "none", borderRadius: 12, fontSize: 14, fontWeight: 700, cursor: dbReady ? "pointer" : "not-allowed", opacity: dbReady ? 1 : 0.6 }}>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M9 12l2 2 4-4"/><path d="M21 12c0 4.97-4.03 9-9 9S3 16.97 3 12 7.03 3 12 3s9 4.03 9 9z"/></svg>
                   {dbReady ? "Validate" : "Engine loading…"}
                 </button>
+              )}
+              {jobOutputs?.length > 0 && (
+                <SaveButton state={saveState.all} onClick={() => saveToMyFiles("all")} label={jobOutputs.length > 1 ? "Save all to My Files" : "Save to My Files"} />
               )}
               <button onClick={resetAll} style={{ padding: "0.85rem 1.5rem", background: "var(--app-card)", border: "1px solid var(--app-border)", color: "var(--app-text)", borderRadius: 12, fontSize: 13.5, fontWeight: 600, cursor: "pointer" }}>Convert Another</button>
             </div>

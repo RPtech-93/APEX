@@ -680,6 +680,44 @@ def is_follow_up(ui: str) -> bool:
         and not re.search(r"\b(sales|revenue|turnover|invoices?|customers?|credit|returns?)\b", ui, re.I)
 
 
+# ── 2026-12-09 fixes ─────────────────────────────────────────────────────────
+# SAP keeps HP part numbers with a region suffix ("5RD66AA#ACJ"), so the model's MATERIALNO = '5RD66AA'
+# found nothing. A code without '#' now also matches its '#...' variants.
+_MAT_EQ = re.compile(r"\bMATERIALNO\s*=\s*'([A-Za-z0-9][A-Za-z0-9\-/.]*)'", re.I)
+
+
+def _material_variants(sql: str) -> str:
+    return _MAT_EQ.sub(lambda m: f"(MATERIALNO = '{m.group(1)}' OR MATERIALNO LIKE '{m.group(1)}#%')", sql)
+
+
+def _add_employee_names(rows: list) -> list:
+    """ZTAB_SALESV1 has only EMPLOYEECODE; add EMPLOYEENAME from HR master PA0001 (code-built query)."""
+    if not rows or "EMPLOYEECODE" not in rows[0] or any("NAME" in k and "EMP" in k for k in rows[0]):
+        return rows
+    codes = sorted({str(r.get("EMPLOYEECODE") or "").strip() for r in rows} - {""})
+    codes = [c.zfill(8) for c in codes if re.fullmatch(r"\d{1,8}", c)][:1000]
+    if not codes:
+        return rows
+    try:
+        with hana_readonly.session() as q:
+            names = {r["PERNR"]: r["ENAME"] for r in q(
+                "SELECT PERNR, MAX(ENAME) AS ENAME FROM SAPABAP1.PA0001 WHERE MANDT='900' AND PERNR IN ("
+                + ",".join(f"'{c}'" for c in codes) + ") GROUP BY PERNR")}
+    except Exception as exc:
+        logger.warning("[SAP] employee names not added: %s", exc)
+        return rows
+    out = []
+    for r in rows:
+        n = {}
+        for k, v in r.items():
+            n[k] = v
+            if k == "EMPLOYEECODE":
+                c = str(v or "").strip()
+                n["EMPLOYEENAME"] = names.get(c.zfill(8)) if re.fullmatch(r"\d{1,8}", c) else None
+        out.append(n)
+    return out
+
+
 def run_question(ui: str, access: dict, previous: dict | None = None) -> dict:
     """-> {'ok', 'rows', 'sql', 'period', 'error'}"""
     ds, de, label, defaulted = question_period(ui)
@@ -700,6 +738,7 @@ def run_question(ui: str, access: dict, previous: dict | None = None) -> dict:
         if not model_sql:
             last_err = "the SQL generator gave no query"
             break
+        model_sql = _material_variants(model_sql)
         try:
             sql = guard_sql(model_sql, access["where"])
         except SqlRefused as exc:
@@ -727,7 +766,7 @@ def run_question(ui: str, access: dict, previous: dict | None = None) -> dict:
                         "Use exactly the period given.\nSQL:")
             continue
         try:
-            rows = _execute(sql)
+            rows = _add_employee_names(_execute(sql))
             logger.info("[SAP] AI SQL ok (%d rows, try %d): %s", len(rows), attempt + 1, model_sql)
             return {"ok": True, "rows": rows, "sql": model_sql, "period": period, "brands": brands}
         except Exception as exc:
@@ -750,9 +789,10 @@ CAPABILITIES = """You can ask SAP sales questions in plain English or Hinglish, 
 • Brand-wise (PGR), category-wise (PCD, Mobile, Networking…), material group (MGR) or SKU / part-number wise sales and quantity
 • Customer / partner-wise: top customers, a customer's invoices, new vs repeat buyers
 • Branch / plant, state, company code (RPPL, STPL, PVPL…) and distribution-channel wise sales
-• Sales employee code wise sales
+• Salesperson (employee) wise sales, with employee names
 • Invoices: count, invoice-level details, PO number / sales order lookup, tax and invoice amount
 • Credit notes, sales returns, cancellations and debit notes
 • Comparisons and growth: this month vs last month, this FY vs last FY, brand A vs brand B
 • Stock / inventory questions are answered from the stock report
+• Customer outstanding / overdue with ageing — e.g. "Bluecom Infotech plant 2200 outstanding and overdue", "top overdue customers Mumbai"
 You only see data for the brand(s) assigned to you."""

@@ -87,11 +87,11 @@ export async function middleware(request) {
   return NextResponse.next();
 }
 
-const PROXIED = ["/pdf-extractor/", "/po-tracker/", "/parquet/", "/auth/", "/sales/", "/admin/", "/sap/", "/api/"];
+const PROXIED = ["/pdf-extractor/", "/po-tracker/", "/parquet/", "/auth/", "/sales/", "/admin/", "/sap/", "/api/", "/recon-api/"];
 
 export const config = {
   matcher: ["/dashboard/sales/:path*", "/dashboard/my-files/:path*", "/dashboard/invoice-extractor/:path*",
             "/dashboard/po-tracker/:path*", "/api/sales/:path*", "/dashboard/admin/:path*", "/dashboard/request-logs/:path*", "/dashboard/parquet-converter/:path*",
             "/pdf-extractor/:path*", "/po-tracker/:path*", "/parquet/:path*", "/auth/:path*", "/sales/:path*",
-            "/admin/:path*", "/sap/:path*", "/api/:path*"],
+            "/admin/:path*", "/sap/:path*", "/api/:path*", "/recon-api/:path*"],
 };

@@ -2,6 +2,7 @@
 import { Icon } from "@/lib/agentUi";
 import PageWrapper from "@/components/PageWrapper";
 import { useState, useEffect } from "react";
+import Link from "next/link";
 
 const SALES_KPIS = [
   { key: "Today's Sales",     icon: "trend", prefix: "₹", suffix: " Cr" },
@@ -122,7 +123,13 @@ export default function SalesPage() {
             <h1 style={{ fontSize:22, fontWeight:700, color:"#fff", margin:0 }}>Sales Intelligence</h1>
             <p style={{ fontSize:13, color:"rgba(255,255,255,0.6)", margin:"4px 0 0" }}>Live SAP HANA data{lastUpdated&&` · Updated ${lastUpdated.toLocaleTimeString()}`}</p>
           </div>
-          <button onClick={()=>{setLoading(true);fetchCells();}} style={{ height:36, padding:"0 16px", background:"linear-gradient(135deg,var(--pa),var(--pa-dd))", color:"#fff", border:"none", borderRadius:8, fontSize:13, fontWeight:500, cursor:"pointer", flexShrink:0 }}>↻ Refresh</button>
+          <div style={{ display:"flex", alignItems:"center", gap:10, flexWrap:"wrap" }}>
+            <Link href="/dashboard/sap-chat" title="Ask SAP sales data in chat — sales, customers, outstanding & overdue"
+              style={{ height:36, padding:"0 16px", display:"inline-flex", alignItems:"center", gap:8, background:"rgba(255,255,255,0.08)", color:"#fff", border:"1px solid rgba(255,255,255,0.25)", borderRadius:8, fontSize:13, fontWeight:600, textDecoration:"none", flexShrink:0 }}>
+              <Icon name="sparkles" size={15} /> Sales Agent – SAP Data
+            </Link>
+            <button onClick={()=>{setLoading(true);fetchCells();}} style={{ height:36, padding:"0 16px", background:"linear-gradient(135deg,var(--pa),var(--pa-dd))", color:"#fff", border:"none", borderRadius:8, fontSize:13, fontWeight:500, cursor:"pointer", flexShrink:0 }}>↻ Refresh</button>
+          </div>
         </div>
 
         {error && <div style={{ background:"#fef2f2", border:"1px solid #fecaca", borderRadius:8, padding:"10px 16px", marginBottom:20, fontSize:13, color:"#ef4444" }}>{error}</div>}

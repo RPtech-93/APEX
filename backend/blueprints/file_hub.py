@@ -457,7 +457,7 @@ def _read_for_ai(file_path: str, original_name: str, max_chars: int = 40000, she
 
                 return "\n".join(lines)[:max_chars]
 
-            df = pd.read_parquet(file_path)
+            df, total_rows = _read_parquet_capped(file_path)
 
             if "_sheet" in df.columns:
                 # Legacy multi-sheet file (uploaded before independent per-sheet
@@ -501,8 +501,11 @@ def _read_for_ai(file_path: str, original_name: str, max_chars: int = 40000, she
             from blueprints.assistant import _df_to_labeled_rows
             header_lines = [
                 f"File: {original_name}",
-                f"EXACT: {len(df):,} rows x {len(df.columns)} columns — computed by the system; "
+                f"EXACT: {total_rows:,} rows x {len(df.columns)} columns — computed by the system; "
                 "quote this exact number when asked, do not recount from the preview text below.",
+                *([f"NOTE: this file is very large — only the first {len(df):,} of {total_rows:,} rows were "
+                   "loaded for this answer. Say so clearly if the question needs totals or rows beyond them."]
+                  if len(df) < total_rows else []),
                 f"Columns: {', '.join(str(c) for c in df.columns)}",
                 f"Column types: {', '.join(f'{c}({_describe_column_type(df.iloc[:, i])})' for i, c in enumerate(df.columns))}",
                 "",
@@ -593,6 +596,57 @@ def _read_for_ai(file_path: str, original_name: str, max_chars: int = 40000, she
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
+
+def register_parquet(email: str, src_path: str, name: str, rows=None, cols=None, converted_from=None) -> dict:
+    """Add an already-converted Parquet (Parquet Converter) to the user's My Files. Raises ValueError."""
+    import shutil
+    d = _user_dir(email)
+    file_id = uuid.uuid4().hex[:16]
+    stored_file = f"{file_id}.parquet"
+    dst = os.path.join(d, stored_file)
+    with _manifest_lock(email):
+        manifest = _load_manifest(email)
+        if len(manifest) >= MAX_FILES:
+            raise ValueError(f"My Files is full ({MAX_FILES} files). Delete some first.")
+        try:
+            os.link(src_path, dst)            # same disk → instant, no extra space
+        except OSError:
+            shutil.copyfile(src_path, dst)
+        size = os.path.getsize(dst)
+        entry = {"id": file_id, "original_name": name, "original_size": size, "ext": ".parquet",
+                 "created": datetime.now(timezone.utc).isoformat(), "stored_as": "parquet",
+                 "stored_file": stored_file, "stored_size": size, "type": "tabular",
+                 "rows": rows, "cols": cols, "source": "parquet-converter"}
+        if converted_from:
+            entry["converted_from"] = converted_from
+        manifest.insert(0, entry)
+        _save_manifest(email, manifest)
+    logger.info("[FileHub] %s saved converted %s → %s (%d bytes)", email, name, stored_file, size)
+    return entry
+
+
+# Chat reads of very big Parquet files load only this many rows (a 16-lakh-row file would need
+# several GB of RAM in pandas). The row total in the AI context still comes from the file metadata.
+AI_MAX_ROWS = int(os.environ.get("FILEHUB_AI_MAX_ROWS", "100000") or 100000)
+
+
+def _read_parquet_capped(path: str):
+    """(DataFrame, total_rows). Reads at most AI_MAX_ROWS rows of a big single-table Parquet."""
+    import pandas as pd
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    pf = pq.ParquetFile(path)
+    total = pf.metadata.num_rows
+    if total <= AI_MAX_ROWS or "_sheet" in pf.schema_arrow.names:
+        return pd.read_parquet(path), total
+    batches, n = [], 0
+    for b in pf.iter_batches(batch_size=20000):
+        batches.append(b)
+        n += b.num_rows
+        if n >= AI_MAX_ROWS:
+            break
+    return pa.Table.from_batches(batches).slice(0, AI_MAX_ROWS).to_pandas(), total
+
 
 @file_hub_bp.route("/filehub/list", methods=["GET"])
 def list_files():
@@ -686,6 +740,17 @@ def upload_file():
             "stored_size": len(data),
             "type": "document",
         })
+        if ext == ".parquet":
+            # An uploaded Parquet is a table, not a document — record its size so questions about it
+            # go to the computed-answer engine (services/file_sql.py) instead of a text preview.
+            try:
+                import pyarrow.parquet as pq
+                md = pq.ParquetFile(os.path.join(d, stored_file)).metadata
+                entry.update({"stored_as": "parquet", "type": "tabular",
+                              "rows": md.num_rows, "cols": md.num_columns})
+            except Exception as e:
+                os.remove(os.path.join(d, stored_file))
+                return jsonify({"error": f"This is not a readable Parquet file ({str(e)[:120]})"}), 400
 
     with _manifest_lock(email):
         manifest = _load_manifest(email)
@@ -732,6 +797,12 @@ def delete_file(file_id: str):
                 os.remove(stored)
         except Exception as e:
             logger.warning("Could not delete %s: %s", stored, e)
+        for extra in (stored + ".profile.json", stored + ".facts.json", _last_q_path(email, file_id)):   # file_sql caches
+            try:
+                if os.path.exists(extra):
+                    os.remove(extra)
+            except OSError:
+                pass
 
         for sheet in entry.get("sheets", []):
             sheet_path = os.path.join(_user_dir(email), sheet["stored_file"])
@@ -939,6 +1010,157 @@ def query_file():
     return jsonify({"answer": answer, "saved_file": saved_file_entry})
 
 
+# ── Big table files: computed answers (services/file_sql.py) ─────────────────
+def _use_sql_engine(entry: dict, file_path: str) -> bool:
+    """Single-table Parquet big enough that a text preview can't hold it → compute the answer instead."""
+    if os.environ.get("FILE_SQL_ENABLED", "1") == "0":
+        return False
+    if entry.get("type") != "tabular" or entry.get("sheets") or not file_path.endswith(".parquet"):
+        return False
+    try:
+        import pyarrow.parquet as pq
+        pf = pq.ParquetFile(file_path)
+        if "_sheet" in pf.schema_arrow.names:
+            return False
+        from services import file_sql
+        return pf.metadata.num_rows >= file_sql.MIN_ROWS
+    except Exception:
+        return False
+
+
+def _last_q_path(email: str, file_id: str) -> str:
+    return os.path.join(_user_dir(email), f".{file_id}.lastq.json")
+
+
+def _sql_answer_stream(email: str, entry: dict, file_path: str, user_input: str, model: str = ""):
+    """SSE events for a computed answer. Returns True when it answered, False for NOSQL (caller falls back)."""
+    import queue
+    import threading
+    from blueprints.assistant import _sse_step
+    from services import file_sql
+    from services import sap_sales_query as ssq
+
+    name = entry["original_name"]
+    ui = ssq.english_periods(user_input)
+    previous = None
+    try:
+        with open(_last_q_path(email, entry["id"])) as f:
+            prev = json.load(f)
+        if file_sql.is_follow_up(user_input):
+            previous = prev
+    except Exception:
+        pass
+
+    if not os.path.exists(file_path + ".profile.json"):
+        yield _sse_step(f"Learning the columns of {name} (first question only)...")
+    else:
+        yield _sse_step(f"Reading the columns of {name}...")
+
+    events: queue.Queue = queue.Queue()
+    box = {}
+
+    def work():
+        try:
+            box["res"] = file_sql.run_question(file_path, name, ui, previous, step=lambda l: events.put(l))
+        except Exception as exc:
+            logger.exception("[FileSQL] crashed on %s", name)
+            box["res"] = {"ok": False, "error": f"Something went wrong while computing the answer ({str(exc)[:200]})."}
+        finally:
+            events.put(None)
+
+    threading.Thread(target=work, daemon=True).start()
+    while True:
+        try:
+            label = events.get(timeout=10)
+        except queue.Empty:
+            yield ": hb\n\n"
+            continue
+        if label is None:
+            break
+        yield _sse_step(label)
+
+    res = box["res"]
+    if res.get("nosql"):
+        return False
+
+    saved_file = None
+    if res.get("ok"):
+        try:
+            with open(_last_q_path(email, entry["id"]), "w") as f:
+                json.dump({"q": user_input, "sql": res.get("base_sql") or res["sql"], "report": res.get("report")}, f)
+        except OSError:
+            pass
+        text = file_sql.to_markdown(res, name)
+        if (file_sql.wants_export(user_input) or res.get("report")) and res["rows"]:
+            yield _sse_step("Writing the Excel file...")
+            try:
+                saved_file = _save_result_excel(email, res, name, user_input)
+                text += file_sql.export_note(res, saved_file.get("rows", 0), "My Files", saved_file["original_name"])
+            except Exception as exc:
+                logger.warning("[FileSQL] Excel export failed: %s", exc)
+                text += f"\n\n_Could not save the Excel file: {str(exc)[:150]}_"
+    else:
+        text = "⚠️ " + res.get("error", "Could not answer this question.")
+        if res.get("sql"):
+            text += f"\n\n**Last query tried:**\n\n```sql\n{res['sql']}\n```"
+    yield f"data: {json.dumps({'t': text})}\n\n"
+    # "which brand is best and WHY", "insights", "recommendations" → exact table above + short explanation
+    if res.get("ok") and res.get("rows") and not res.get("report") and file_sql.wants_explanation(user_input):
+        yield _sse_step("Writing the explanation (figures checked against the data)...")
+        box2 = {}
+
+        def explain():
+            try:
+                box2["t"] = file_sql.checked_explanation(file_path, name, user_input, text,
+                                                         model or llm_config.DEFAULT_MODEL, res=res)
+            except Exception as exc:
+                logger.warning("[FileSQL] explanation failed: %s", exc)
+            finally:
+                box2["done"] = True
+
+        th = threading.Thread(target=explain, daemon=True)
+        th.start()
+        while not box2.get("done"):
+            th.join(timeout=10)
+            if not box2.get("done"):
+                yield ": hb\n\n"
+        expl = (box2.get("t") or "").strip()
+        if expl:
+            add = "\n\n### What this means\n\n" + expl
+            text += add
+            yield f"data: {json.dumps({'t': add})}\n\n"
+    yield f"data: {json.dumps({'done': True, 'clean': text, 'next_actions': [], 'saved_file': saved_file})}\n\n"
+    return True
+
+
+def _save_result_excel(email: str, res: dict, source_name: str, question: str) -> dict:
+    from services import file_sql
+    base = re.sub(r"[^\w\-]+", "_", os.path.splitext(source_name)[0])[:30].strip("_") or "file"
+    words = re.sub(r"[^\w]+", "_", question.lower())[:40].strip("_")
+    nice = f"{base}_{words}.xlsx"
+    if res.get("report"):
+        nice = re.sub(r"\W+", "_", res["report"]) + f"_{words}.xlsx"
+    file_id = uuid.uuid4().hex[:16]
+    d = _user_dir(email)
+    stored_file = f"{file_id}.xlsx"
+    path = os.path.join(d, stored_file)
+    written = file_sql.write_excel(res, path)
+    size = os.path.getsize(path)
+    entry = {"id": file_id, "original_name": nice, "original_size": size, "ext": ".xlsx",
+             "created": datetime.now(timezone.utc).isoformat(), "stored_as": "original",
+             "stored_file": stored_file, "stored_size": size, "type": "document",
+             "rows": written, "cols": len(res["columns"]), "source": "file-question-export"}
+    with _manifest_lock(email):
+        manifest = _load_manifest(email)
+        if len(manifest) >= MAX_FILES:
+            os.remove(path)
+            raise ValueError(f"My Files is full ({MAX_FILES} files) — delete some first")
+        manifest.insert(0, entry)
+        _save_manifest(email, manifest)
+    logger.info("[FileSQL] %s exported %d rows → %s", email, len(res["rows"]), nice)
+    return entry
+
+
 @file_hub_bp.route("/filehub/query-stream", methods=["POST"])
 def query_file_stream():
     """SSE version of /filehub/query — emits 'Reading <file>...' / 'Analyzing
@@ -966,6 +1188,20 @@ def query_file_stream():
     def _generate():
         from blueprints.assistant import _sse_step, _stream_tokens_and_finalize
 
+        if _use_sql_engine(entry, file_path):
+            done = yield from _sql_answer_stream(email, entry, file_path, user_input, model)
+            if done:
+                return
+            # Not a data question ("what is this file about") → answer from the exact column profile
+            from services import file_sql
+            yield _sse_step("Analyzing the file...")
+            messages = [
+                {"role": "system", "content": file_sql.OVERVIEW_PROMPT
+                 + file_sql.overview_context(file_path, entry["original_name"])},
+                {"role": "user", "content": user_input},
+            ]
+            yield from _stream_tokens_and_finalize(messages, model, ollama_url, email, "myfiles", None, user_input)
+            return
         yield _sse_step(f"Reading {entry['original_name']}...")
         sheet_list = _sheet_paths(email, entry)
         _, max_chars = _query_context_budget(file_path, sheet_list)

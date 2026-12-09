@@ -74,6 +74,46 @@ _SMALL_TALK_RE = re.compile(
     r"(?:[\s,!.]+(?:there|team|sir|ji|bhai|apex|agent|again))*\W*$", re.IGNORECASE)
 
 
+# general_chat (agent option): a general / conceptual question is answered from the model's own
+# knowledge with NO tools (no recon run, no earlier results repeated). Decided by code from the user's
+# own message, never by the model: no digits (dates, SKUs, amounts) and no request to fetch / run / send
+# something, AND either a question form ("kya hai", "what is", "difference", "samjhao" ...) or none of
+# the agent's data words. Everything else stays under require_tool.
+_ACTION_RE = re.compile(
+    r"\b(?:run|re-?run|chala\w*|chalao|give|de\s*do|dedo|do\s+na|show|dikha\w*|check|verify|list|nikal\w*|"
+    r"bhej\w*|send|mail\s+kar\w*|draft|approve|reject|pending|download|report\s+do|start|karo\s+recon|"
+    r"recon\s+karo|status|kitna|kitne|kitni|how\s+many|how\s+much|which|kaun\s*s[ae]|kon\s*s[ae])\b", re.IGNORECASE)
+_QUESTION_RE = re.compile(
+    r"\b(?:kya\s+(?:hai|hota|hoti|hote|matlab)|kise\s+kehte|matlab|meaning|what\s+(?:is|are|does|do)|"
+    r"why|kyu|kyon|kyun|how\s+(?:does|do|is|to)|kaise\s+(?:kaam|hota|karte|kare|likh)|difference|farak|fark|"
+    r"antar|explain|samjha\w*|define|definition|example|likhna|likh\s+do|help\s+me\s+write)\b",
+    re.IGNORECASE)
+
+
+def _has_word(low, words):
+    return any(re.search(r"\b" + re.escape(w) + r"\b", low) for w in words)
+
+
+def is_general_question(text, data_words=(), result_words=()):
+    """A general / conceptual question that needs no data lookup (see general_chat above).
+    result_words (e.g. gaps, delta, approvals): asking about them is always a data request."""
+    t = (text or "").strip()
+    if not t or len(t) > 400 or re.search(r"\d", t) or _ACTION_RE.search(t):
+        return False
+    low = t.lower()
+    if _has_word(low, result_words):
+        return False
+    if _QUESTION_RE.search(t):
+        return True
+    return not _has_word(low, data_words)
+
+
+_GENERAL_NOTE = ("\nThis message is a GENERAL question, not a request for data: answer it briefly from your own "
+                 "knowledge, in the user's language. Do not run or repeat any reconciliation and do not quote "
+                 "figures from earlier results. If the user really wants data, tell them what to ask "
+                 "(e.g. 'run HP ASPEN recon', 'Asus recon September 2026').")
+
+
 def is_small_talk(text):
     """Greeting / thanks / "what can you do" - the user's whole message, no numbers."""
     text = (text or "").strip()
@@ -275,6 +315,9 @@ _EMAIL_IN_TEXT_RE = re.compile(r"[A-Za-z0-9._%+'\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0
 
 # ── number check ─────────────────────────────────────────────────────────────
 _NUM_RE = re.compile(r"(?<![\w.])-?\d[\d,]*(?:\.\d+)?")
+# "-Rs 143.44" / "-₹143.44" in a tool result is the negative amount -143.44 (the currency mark sits
+# between the sign and the digits, so _NUM_RE alone only sees 143.44 and the model's "-143.44" got flagged)
+_NEG_MONEY_RE = re.compile(r"(?<![\w.])[-−]\s*(?:Rs\.?|INR|₹)\s*(\d[\d,]*(?:\.\d+)?)")
 
 
 def _numbers(text):
@@ -282,6 +325,11 @@ def _numbers(text):
     for m in _NUM_RE.findall(text or ""):
         try:
             out.add(round(float(m.replace(",", "")), 2))
+        except ValueError:
+            pass
+    for m in _NEG_MONEY_RE.findall(text or ""):
+        try:
+            out.add(-round(float(m.replace(",", "")), 2))
         except ValueError:
             pass
     return out
@@ -344,6 +392,19 @@ def unverified_dates(answer, sources):
     return list(dict.fromkeys(f"{y:04d}-{m:02d}-{d:02d}" for (y, m, d), _ in _dates(answer) if (y, m, d) not in known))
 
 
+def fixed_reply(agent, text):
+    """agents_config fixed_replies: a canned answer decided by code (no model, no tool), e.g. the BOS Agent's
+    "vendor statement recon is not available yet" - the model kept running other tools for these."""
+    low = (text or "").strip().lower()
+    for r in agent.get("fixed_replies") or ():
+        try:
+            if re.search(r["match"], low) and not (r.get("unless") and re.search(r["unless"], low)):
+                return str(r["reply"]).strip()
+        except re.error:
+            logger.warning("[Agent] bad fixed_replies regex in %s: %r", agent.get("id"), r.get("match"))
+    return None
+
+
 # ── the loop ─────────────────────────────────────────────────────────────────
 def run(agent, email, prompt, *, trigger="chat", history=None, extra_system=None, context=None):
     """Generator of progress events, ending with one {"type": "answer"} event.
@@ -351,6 +412,12 @@ def run(agent, email, prompt, *, trigger="chat", history=None, extra_system=None
     run_id = agent_store.start_run(agent["id"], email, trigger, prompt)
     ctx = {**(context or {}), "run_id": run_id, "email": email, "agent_id": agent["id"], "trigger": trigger,
            "prompt": prompt}
+    canned = fixed_reply(agent, prompt) if trigger == "chat" else None
+    if canned:
+        logger.info("[Agent] run=%s fixed reply (agents_config fixed_replies)", run_id[:8])
+        agent_store.finish_run(run_id, "done", 0, answer=canned)
+        yield {"type": "answer", "text": canned, "status": "done", "run_id": run_id, "unverified": []}
+        return
     specs = agent_tools.specs_for(agent["tools"])
     system = agent["system_prompt"] + ENGINE_RULES + (("\n" + extra_system) if extra_system else "")
     messages = [{"role": "system", "content": system}]
@@ -362,7 +429,13 @@ def run(agent, email, prompt, *, trigger="chat", history=None, extra_system=None
     proposed, claim_checked = False, False
     blocked = []                               # hard-rule refusals the user must be told about
     called, refusal_checked = set(), False     # tools that ran; "not covered" re-check done
-    need_tool = agent.get("require_tool") and not is_small_talk(prompt)
+    gc = agent.get("general_chat")
+    general = bool(agent.get("require_tool") and gc is not None and not is_small_talk(prompt)
+                   and is_general_question(prompt, gc.get("data_words") or (), gc.get("result_words") or ()))
+    if general:
+        messages[0]["content"] += _GENERAL_NOTE
+        logger.info("[Agent] run=%s general question - answered without tools", run_id[:8])
+    need_tool = agent.get("require_tool") and not is_small_talk(prompt) and not general
     tool_nudged, force_tool = False, False     # require_tool: already sent back once / next step must call a tool
     must_call = "document_check" if "document_check" in agent["tools"] and is_doc_recheck(prompt) else None
     try:
@@ -372,7 +445,7 @@ def run(agent, email, prompt, *, trigger="chat", history=None, extra_system=None
             if limit_hit:
                 messages.append({"role": "user", "content": _LIMIT_NOTE})
             yield {"type": "step", "label": "Thinking…" if step == 1 else "Reading the results…"}
-            if limit_hit or not specs:
+            if limit_hit or not specs or general:
                 choice = "none"
             elif must_call and must_call not in called:
                 choice = {"type": "function", "function": {"name": must_call}}
@@ -464,7 +537,23 @@ def run(agent, email, prompt, *, trigger="chat", history=None, extra_system=None
         answer += "\n\nSources looked up: " + "; ".join(cited[:6])
     for note in _source_notes(sources, answer):
         answer = f"> ℹ {note}\n\n" + answer
-    unverified = unverified_numbers(answer, sources)
+    # a tool result with "answer_note" (e.g. "same numbers as the run at 14:40 - reused") is shown above the answer
+    for text in sources[1:]:
+        try:
+            note = (json.loads(text) or {}).get("answer_note")
+        except Exception:
+            continue
+        if isinstance(note, str) and note.strip() and note.strip() not in answer:
+            answer = f"> ℹ {note.strip()}\n\n" + answer
+    # a tool result with "answer_prefix" (e.g. the BOS BETA label) must open the answer - added by code
+    for text in sources[1:]:
+        try:
+            pre = (json.loads(text) or {}).get("answer_prefix")
+        except Exception:
+            continue
+        if isinstance(pre, str) and pre.strip() and not answer.lstrip().lstrip("*>⚠ ").startswith(pre.strip()):
+            answer = f"**⚠ {pre.strip()}**\n\n" + answer.replace(pre.strip(), "").lstrip(" -:.\n")
+    unverified = [] if general else unverified_numbers(answer, sources)   # general: no data was claimed
     if unverified:
         logger.warning("[Agent] run=%s figures not from tools: %s", run_id[:8], unverified[:10])
         answer += ("\n\n> ⚠ Check before using: " + ", ".join(unverified[:10])
@@ -482,7 +571,7 @@ def run(agent, email, prompt, *, trigger="chat", history=None, extra_system=None
     if verbatim and not all(v in answer for v in verbatim):
         logger.warning("[Agent] run=%s model changed a verbatim tool reply - showing the tool's text", run_id[:8])
         answer = "\n\n".join(verbatim)
-    bad_dates = unverified_dates(answer, sources)
+    bad_dates = [] if general else unverified_dates(answer, sources)
     if bad_dates:
         logger.warning("[Agent] run=%s dates not from tools: %s", run_id[:8], bad_dates[:10])
         answer += ("\n\n> ⚠ Check before using: date(s) " + ", ".join(bad_dates[:10])
